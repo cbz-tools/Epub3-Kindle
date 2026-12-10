@@ -662,12 +662,7 @@ fn apply_metadata_meta(result: &mut ParsedOpf, field: MetadataMetaField, value: 
             result.metadata.original_resolution = Some(value.to_owned());
         }
         MetadataMetaField::PrimaryWritingMode => {
-            let normalized = value.to_ascii_lowercase();
-            let parsed = if normalized == "horizontal-rl" {
-                Some(WritingMode::HorizontalTb)
-            } else {
-                parse_writing_mode(value)
-            };
+            let parsed = parse_writing_mode(value);
             if result.primary_writing_mode.is_none() {
                 if let Some(parsed) = parsed {
                     result.primary_writing_mode = Some(parsed);

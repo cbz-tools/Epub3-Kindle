@@ -57,6 +57,141 @@ fn language_expectation(source: &'static str) -> LanguageExpectation {
             marker: "AUTH_LANG_ko",
             locale: 0x0000_0012,
         },
+        "fa" => LanguageExpectation {
+            source,
+            marker: "AUTH_LANG_fa",
+            locale: 0x0000_0029,
+        },
+        "fa-IR" => LanguageExpectation {
+            source,
+            marker: "AUTH_LANG_fa-IR",
+            locale: 0x0000_0029,
+        },
+        "ar-EG" => LanguageExpectation {
+            source,
+            marker: "AUTH_LANG_ar-EG",
+            locale: 0x0000_0c01,
+        },
+        "ar-IQ" => LanguageExpectation {
+            source,
+            marker: "AUTH_LANG_ar-IQ",
+            locale: 0x0000_0801,
+        },
+        "ar-LY" => LanguageExpectation {
+            source,
+            marker: "AUTH_LANG_ar-LY",
+            locale: 0x0000_1001,
+        },
+        "de-CH" => LanguageExpectation {
+            source,
+            marker: "AUTH_LANG_de-CH",
+            locale: 0x0000_0807,
+        },
+        "en-CA" => LanguageExpectation {
+            source,
+            marker: "AUTH_LANG_en-CA",
+            locale: 0x0000_1009,
+        },
+        "es-MX" => LanguageExpectation {
+            source,
+            marker: "AUTH_LANG_es-MX",
+            locale: 0x0000_080a,
+        },
+        "fr-CA" => LanguageExpectation {
+            source,
+            marker: "AUTH_LANG_fr-CA",
+            locale: 0x0000_0c0c,
+        },
+        "it-CH" => LanguageExpectation {
+            source,
+            marker: "AUTH_LANG_it-CH",
+            locale: 0x0000_0810,
+        },
+        "nl-BE" => LanguageExpectation {
+            source,
+            marker: "AUTH_LANG_nl-BE",
+            locale: 0x0000_0813,
+        },
+        "pt-BR" => LanguageExpectation {
+            source,
+            marker: "AUTH_LANG_pt-BR",
+            locale: 0x0000_0416,
+        },
+        "sr" => LanguageExpectation {
+            source,
+            marker: "AUTH_LANG_sr",
+            locale: 0x0000_0c1a,
+        },
+        "hr" => LanguageExpectation {
+            source,
+            marker: "AUTH_LANG_hr",
+            locale: 0x0000_001a,
+        },
+        "sv-FI" => LanguageExpectation {
+            source,
+            marker: "AUTH_LANG_sv-FI",
+            locale: 0x0000_081d,
+        },
+        "uz-UZ" => LanguageExpectation {
+            source,
+            marker: "AUTH_LANG_uz-UZ",
+            locale: 0x0000_0843,
+        },
+        "uz-Cyrl-UZ" => LanguageExpectation {
+            source,
+            marker: "AUTH_LANG_uz-Cyrl-UZ",
+            locale: 0x0000_0843,
+        },
+        "uz-Cyrl" => LanguageExpectation {
+            source,
+            marker: "AUTH_LANG_uz-Cyrl",
+            locale: 0x0000_0043,
+        },
+        "en-u-rg-CAzzzz" => LanguageExpectation {
+            source,
+            marker: "AUTH_LANG_en-u-rg-CAzzzz",
+            locale: 0x0000_0009,
+        },
+        "en-x-GB" => LanguageExpectation {
+            source,
+            marker: "AUTH_LANG_en-x-GB",
+            locale: 0x0000_0009,
+        },
+        "fas-IR" => LanguageExpectation {
+            source,
+            marker: "AUTH_LANG_fas-IR",
+            locale: 0x0000_0029,
+        },
+        "zz-US" => LanguageExpectation {
+            source,
+            marker: "AUTH_LANG_zz-US",
+            locale: 0,
+        },
+        "ru" => LanguageExpectation {
+            source,
+            marker: "AUTH_LANG_ru",
+            locale: 0x0000_0019,
+        },
+        "en-GB" => LanguageExpectation {
+            source,
+            marker: "AUTH_LANG_en-GB",
+            locale: 0x0000_0809,
+        },
+        "EN-gb" => LanguageExpectation {
+            source,
+            marker: "AUTH_LANG_EN-gb",
+            locale: 0x0000_0809,
+        },
+        "en-ZZ" => LanguageExpectation {
+            source,
+            marker: "AUTH_LANG_en-ZZ",
+            locale: 0x0000_0009,
+        },
+        "und" => LanguageExpectation {
+            source,
+            marker: "AUTH_LANG_und",
+            locale: 0,
+        },
         other => panic!("unexpected fixed language variation {other}"),
     }
 }
@@ -75,6 +210,11 @@ fn assert_language_metadata(header: &MobiHeader<'_>, expected: &LanguageExpectat
         header.locale, expected.locale,
         "MOBI Header locale must preserve the externally defined main language/dialect for {}",
         expected.source
+    );
+    assert_eq!(
+        header.exth_text(524).as_deref(),
+        Some(expected.source),
+        "EXTH 524 must preserve the original source tag, including when the legacy locale has no mapping"
     );
     if let Some(target) = header.exth_text(524) {
         let source = bcp47_primary_region(expected.source);

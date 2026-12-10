@@ -1,8 +1,15 @@
-use epub3_kindle::{Compression, ConvertOptions, file, memory};
+use epub3_kindle::{Compression, ConvertOptions, OutputFormat, file, memory};
 
 use crate::audit_support::epub;
 use crate::audit_support::palm::{PalmDb, assert_record_pointer, reconstruct_text};
 use crate::audit_support::temp::TempDir;
+
+fn plain() -> ConvertOptions {
+    ConvertOptions {
+        compression: Compression::None,
+        ..ConvertOptions::default()
+    }
+}
 
 fn dual(input: Vec<u8>, label: &str) -> Vec<u8> {
     let tmp = TempDir::new(label);
@@ -273,6 +280,163 @@ fn writing_mode_and_page_progression_metadata_do_not_contradict_source_semantics
             "emitted page-progression metadata contradicts source"
         );
     }
+
+    let horizontal_rtl_input = epub::horizontal_rtl_direction_pages();
+    let horizontal_rtl =
+        memory::convert(&horizontal_rtl_input, &plain()).expect("horizontal RTL AZW3 converts");
+    let hdb = PalmDb::parse(&horizontal_rtl).expect("horizontal RTL PalmDB");
+    let hh = hdb.mobi_header(0).expect("horizontal RTL MOBI header");
+    assert_eq!(
+        hh.exth_text(525).as_deref(),
+        Some("horizontal-rl"),
+        "RTL body direction must set KF8 writing direction independently of page progression"
+    );
+    assert_eq!(hh.exth_text(527).as_deref(), Some("rtl"));
+
+    let dual = memory::convert(
+        &horizontal_rtl_input,
+        &ConvertOptions {
+            format: OutputFormat::Mobi,
+            compression: Compression::None,
+        },
+    )
+    .expect("horizontal RTL Dual MOBI converts");
+    let dual_db = PalmDb::parse(&dual).expect("horizontal RTL Dual PalmDB");
+    let kf7 = dual_db.mobi_header(0).expect("Dual KF7 header");
+    let kf8_index = kf7.exth_u32(121).expect("Dual KF8 boundary") as usize;
+    let kf8 = dual_db.mobi_header(kf8_index).expect("Dual KF8 header");
+    assert_eq!(kf8.exth_text(525).as_deref(), Some("horizontal-rl"));
+    assert_eq!(kf8.exth_text(527).as_deref(), Some("rtl"));
+
+    let left_horizontal_rtl_progression =
+        memory::convert(&epub::horizontal_ltr_with_rtl_progression(), &plain())
+            .expect("left-to-right horizontal EPUB with RTL progression converts");
+    let ldb = PalmDb::parse(&left_horizontal_rtl_progression).expect("control PalmDB");
+    let lh = ldb.mobi_header(0).expect("control MOBI header");
+    assert_eq!(lh.exth_text(525).as_deref(), Some("horizontal-lr"));
+    assert_eq!(lh.exth_text(527).as_deref(), Some("rtl"));
+
+    let primary_mode = memory::convert(&epub::horizontal_primary_mode_rl(), &plain())
+        .expect("explicit reflowable horizontal-rl mode converts");
+    let primary_db = PalmDb::parse(&primary_mode).expect("primary mode PalmDB");
+    let primary_header = primary_db.mobi_header(0).expect("primary mode MOBI header");
+    assert_eq!(
+        primary_header.exth_text(525).as_deref(),
+        Some("horizontal-rl")
+    );
+    assert_eq!(primary_header.exth_text(527).as_deref(), Some("ltr"));
+
+    let primary_tb = memory::convert(&epub::horizontal_primary_mode_tb(), &plain())
+        .expect("explicit horizontal-tb primary mode converts");
+    let primary_tb_db = PalmDb::parse(&primary_tb).expect("horizontal-tb PalmDB");
+    let primary_tb_header = primary_tb_db
+        .mobi_header(0)
+        .expect("horizontal-tb MOBI header");
+    assert_eq!(
+        primary_tb_header.exth_text(525).as_deref(),
+        Some("horizontal-lr"),
+        "CSS horizontal-tb must normalize to the existing Kindle horizontal-lr value"
+    );
+    assert_eq!(primary_tb_header.exth_text(527).as_deref(), Some("ltr"));
+
+    let css_rtl = memory::convert(&epub::horizontal_css_rtl_direction(), &plain())
+        .expect("CSS-directed horizontal RTL EPUB converts");
+    let css_rtl_db = PalmDb::parse(&css_rtl).expect("CSS-directed PalmDB");
+    let css_rtl_header = css_rtl_db.mobi_header(0).expect("CSS-directed MOBI header");
+    assert_eq!(
+        css_rtl_header.exth_text(525).as_deref(),
+        Some("horizontal-rl")
+    );
+    assert_eq!(css_rtl_header.exth_text(527).as_deref(), Some("rtl"));
+
+    let scoped_css = memory::convert(
+        &epub::horizontal_css_scoped_and_conditional_direction(),
+        &plain(),
+    )
+    .expect("scoped and conditional CSS direction fixture converts");
+    let scoped_db = PalmDb::parse(&scoped_css).expect("scoped CSS PalmDB");
+    let scoped_header = scoped_db.mobi_header(0).expect("scoped CSS MOBI header");
+    assert_eq!(
+        scoped_header.exth_text(525).as_deref(),
+        Some("horizontal-lr"),
+        "body.foo and @media rules without a common root basis must not flip the publication"
+    );
+    assert_eq!(scoped_header.exth_text(527).as_deref(), Some("rtl"));
+
+    let one_document_css = memory::convert(
+        &epub::horizontal_css_direction_only_on_one_document(),
+        &plain(),
+    )
+    .expect("one-document CSS direction fixture converts");
+    let one_document_db = PalmDb::parse(&one_document_css).expect("one-document CSS PalmDB");
+    let one_document_header = one_document_db
+        .mobi_header(0)
+        .expect("one-document CSS MOBI header");
+    assert_eq!(
+        one_document_header.exth_text(525).as_deref(),
+        Some("horizontal-lr")
+    );
+    assert_eq!(one_document_header.exth_text(527).as_deref(), Some("rtl"));
+
+    let print_css = memory::convert(&epub::horizontal_css_print_only_direction(), &plain())
+        .expect("print-only CSS direction fixture converts");
+    let print_db = PalmDb::parse(&print_css).expect("print-only CSS PalmDB");
+    let print_header = print_db.mobi_header(0).expect("print-only CSS MOBI header");
+    assert_eq!(
+        print_header.exth_text(525).as_deref(),
+        Some("horizontal-lr"),
+        "print-only CSS must not set the publication-wide screen direction"
+    );
+    assert_eq!(print_header.exth_text(527).as_deref(), Some("rtl"));
+
+    let mixed_direction = memory::convert(&epub::horizontal_mixed_direction_tie(), &plain())
+        .expect("mixed chapter directions convert");
+    let mixed_db = PalmDb::parse(&mixed_direction).expect("mixed direction PalmDB");
+    let mixed_header = mixed_db
+        .mobi_header(0)
+        .expect("mixed direction MOBI header");
+    assert_eq!(
+        mixed_header.exth_text(525).as_deref(),
+        Some("horizontal-lr"),
+        "a tie between explicit chapter directions must use the LTR default"
+    );
+    assert_eq!(mixed_header.exth_text(527).as_deref(), Some("rtl"));
+
+    let mixed_majority = memory::convert(&epub::horizontal_mixed_direction_majority(), &plain())
+        .expect("mixed chapter direction majority converts");
+    let majority_db = PalmDb::parse(&mixed_majority).expect("mixed majority PalmDB");
+    let majority_header = majority_db
+        .mobi_header(0)
+        .expect("mixed majority MOBI header");
+    assert_eq!(
+        majority_header.exth_text(525).as_deref(),
+        Some("horizontal-rl"),
+        "a strict RTL majority among explicit chapter directions sets horizontal-rl"
+    );
+    assert_eq!(majority_header.exth_text(527).as_deref(), Some("rtl"));
+
+    let local_bidi = memory::convert(&epub::horizontal_local_bidi_text(), &plain())
+        .expect("local bidi text converts");
+    let local_db = PalmDb::parse(&local_bidi).expect("local bidi PalmDB");
+    let local_header = local_db.mobi_header(0).expect("local bidi MOBI header");
+    assert_eq!(
+        local_header.exth_text(525).as_deref(),
+        Some("horizontal-lr")
+    );
+    let local_text_bytes =
+        reconstruct_text(&local_db, &local_header).expect("reconstruct local bidi text");
+    let local_text = String::from_utf8_lossy(&local_text_bytes);
+    assert!(local_text.contains("AUTH_HORIZONTAL_DIRECTION_1"));
+    assert!(local_text.contains("مرحبا"));
+
+    let fixed_explicit = memory::convert(&epub::fixed_layout_primary_horizontal_rl(), &plain())
+        .expect("fixed-layout explicit horizontal-rl mode converts");
+    let fixed_db = PalmDb::parse(&fixed_explicit).expect("fixed-layout PalmDB");
+    let fixed_header = fixed_db.mobi_header(0).expect("fixed-layout MOBI header");
+    assert_eq!(
+        fixed_header.exth_text(525).as_deref(),
+        Some("horizontal-rl")
+    );
 }
 
 #[test]

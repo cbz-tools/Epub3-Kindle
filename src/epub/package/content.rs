@@ -18,6 +18,8 @@ pub(super) struct DiscoveredContent {
     pub(super) content: Vec<ContentDocument>,
     pub(super) reading_items: Vec<ReadingOrderItem>,
     pub(super) document_writing_modes: Vec<Option<crate::book::WritingMode>>,
+    pub(super) document_directions: Vec<Option<crate::book::Direction>>,
+    pub(super) document_direction_styles: Vec<Vec<String>>,
     pub(super) fixed_page_viewports: Vec<Option<String>>,
 }
 
@@ -50,6 +52,8 @@ pub(super) fn discover_content(
     let mut content = Vec::new();
     let mut reading_items = Vec::new();
     let mut document_writing_modes = Vec::new();
+    let mut document_directions = Vec::new();
+    let mut document_direction_styles = Vec::new();
     let mut fixed_page_viewports = Vec::new();
     let cover_image_paths = cover_image_paths(parsed, base);
     let mut occupied_resource_ids = resources
@@ -105,7 +109,7 @@ pub(super) fn discover_content(
             } else {
                 None
             };
-            let (mut semantic, writing_mode) =
+            let (mut semantic, writing_mode, direction) =
                 parse_xhtml_semantics_and_document_root_writing_mode(&source)?;
             semantic.is_cover = semantic.is_cover
                 || is_legacy_svg_cover_document(
@@ -118,6 +122,7 @@ pub(super) fn discover_content(
             let is_cover = semantic.is_cover;
             drop(semantic);
             document_writing_modes.push(writing_mode);
+            document_directions.push(direction);
             let discovered_styles = document_styles_with_occupied_hrefs(
                 &source,
                 &effective_item.href,
@@ -129,6 +134,17 @@ pub(super) fn discover_content(
                 .iter()
                 .map(|style| style.reference.clone())
                 .collect::<Vec<_>>();
+            let direction_styles = discovered_styles
+                .iter()
+                .filter(|style| {
+                    style
+                        .media
+                        .as_deref()
+                        .is_none_or(|media| media.trim().eq_ignore_ascii_case("all"))
+                })
+                .map(|style| style.reference.clone())
+                .collect::<Vec<_>>();
+            document_direction_styles.push(direction_styles);
             let dropped_stylesheets = referenced_styles
                 .iter()
                 .filter_map(|reference| resolve_path(&effective_item.href, reference))
@@ -190,6 +206,8 @@ pub(super) fn discover_content(
         content,
         reading_items,
         document_writing_modes,
+        document_directions,
+        document_direction_styles,
         fixed_page_viewports,
     })
 }

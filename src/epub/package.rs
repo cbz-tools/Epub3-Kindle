@@ -57,6 +57,8 @@ pub fn parse_epub_with_warnings(input: &[u8], warnings: &mut WarningCollector) -
         content,
         reading_items,
         document_writing_modes,
+        document_directions,
+        document_direction_styles,
         fixed_page_viewports,
     } = discover_content(
         ContentDiscoveryContext {
@@ -74,10 +76,13 @@ pub fn parse_epub_with_warnings(input: &[u8], warnings: &mut WarningCollector) -
 
     let navigation = load_navigation(&mut archive, &parsed, &base, &manifest_id_index)?;
     let layout = infer_layout(
+        &content,
         &styles,
         parsed.page_progression,
         parsed.primary_writing_mode,
         &document_writing_modes,
+        &document_directions,
+        &document_direction_styles,
     );
     let cover = parsed.metadata.cover.clone().or_else(|| {
         parsed

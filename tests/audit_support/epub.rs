@@ -914,6 +914,10 @@ pub fn fixed_layout() -> Vec<u8> {
     fixed_layout_with_original_resolution(true)
 }
 
+pub fn fixed_layout_primary_horizontal_rl() -> Vec<u8> {
+    fixed_layout_with_primary_writing_mode(true, Some("horizontal-rl"))
+}
+
 /// The fixed-layout authority input deliberately omits Amazon's legacy
 /// `original-resolution` metadata.  Each fixed XHTML page still carries the
 /// same numeric viewport, so the converter must derive one publication-level
@@ -1081,11 +1085,21 @@ pub fn epc008_fixed_layout_xhtml_with_inline_svg() -> Vec<u8> {
 }
 
 fn fixed_layout_with_original_resolution(explicit_original_resolution: bool) -> Vec<u8> {
+    fixed_layout_with_primary_writing_mode(explicit_original_resolution, None)
+}
+
+fn fixed_layout_with_primary_writing_mode(
+    explicit_original_resolution: bool,
+    primary_writing_mode: Option<&str>,
+) -> Vec<u8> {
     let original_resolution = if explicit_original_resolution {
         r#"<meta name="original-resolution" content="1200x800"/>"#
     } else {
         ""
     };
+    let primary_writing_mode = primary_writing_mode
+        .map(|mode| format!(r#"<meta name="primary-writing-mode" content="{mode}"/>"#))
+        .unwrap_or_default();
     let opf = package(
         "",
         r#"<item id="nav" href="nav.xhtml" media-type="application/xhtml+xml" properties="nav"/>
@@ -1094,7 +1108,7 @@ fn fixed_layout_with_original_resolution(explicit_original_resolution: bool) -> 
 <item id="page" href="images/page.png" media-type="image/png"/>"#,
         r#"<itemref idref="p1" properties="page-spread-left"/><itemref idref="p2" properties="page-spread-right"/>"#,
         &format!(
-            r#"<meta property="rendition:layout">pre-paginated</meta><meta property="rendition:orientation">landscape</meta><meta property="rendition:spread">both</meta><meta property="rendition:viewport">width=1200,height=800</meta>{original_resolution}"#
+            r#"<meta property="rendition:layout">pre-paginated</meta><meta property="rendition:orientation">landscape</meta><meta property="rendition:spread">both</meta><meta property="rendition:viewport">width=1200,height=800</meta>{original_resolution}{primary_writing_mode}"#
         ),
     );
     let head = "<meta name=\"viewport\" content=\"width=1200,height=800\"/><style>html,body{margin:0;width:1200px;height:800px}</style>";
@@ -2374,10 +2388,43 @@ fn publication_language(language: &'static str) -> Vec<u8> {
 }
 
 pub fn publication_languages() -> Vec<(&'static str, Vec<u8>)> {
-    ["ja", "en-US", "zh-CN", "zh-TW", "ko"]
-        .into_iter()
-        .map(|language| (language, publication_language(language)))
-        .collect()
+    [
+        "ja",
+        "en-US",
+        "zh-CN",
+        "zh-TW",
+        "ko",
+        "fa",
+        "fa-IR",
+        "ar-EG",
+        "ru",
+        "en-GB",
+        "en-ZZ",
+        "ar-IQ",
+        "ar-LY",
+        "de-CH",
+        "en-CA",
+        "es-MX",
+        "fr-CA",
+        "it-CH",
+        "nl-BE",
+        "pt-BR",
+        "sr",
+        "hr",
+        "sv-FI",
+        "uz-UZ",
+        "uz-Cyrl-UZ",
+        "uz-Cyrl",
+        "EN-gb",
+        "en-u-rg-CAzzzz",
+        "en-x-GB",
+        "fas-IR",
+        "zz-US",
+        "und",
+    ]
+    .into_iter()
+    .map(|language| (language, publication_language(language)))
+    .collect()
 }
 
 pub fn html_file_count(count: usize) -> Vec<u8> {
@@ -3079,4 +3126,166 @@ pub fn rtl_progression() -> Vec<u8> {
             ),
         ),
     ])
+}
+
+fn horizontal_direction_book(
+    language: &str,
+    page_progression: &str,
+    chapter_directions: &[Option<&str>],
+    primary_writing_mode: Option<&str>,
+    head_extra: &str,
+    local_bidi: bool,
+) -> Vec<u8> {
+    let head_extras = vec![head_extra; chapter_directions.len()];
+    horizontal_direction_book_with_head_extras(
+        language,
+        page_progression,
+        chapter_directions,
+        primary_writing_mode,
+        &head_extras,
+        local_bidi,
+    )
+}
+
+fn horizontal_direction_book_with_head_extras(
+    language: &str,
+    page_progression: &str,
+    chapter_directions: &[Option<&str>],
+    primary_writing_mode: Option<&str>,
+    head_extras: &[&str],
+    local_bidi: bool,
+) -> Vec<u8> {
+    assert_eq!(chapter_directions.len(), head_extras.len());
+    let mut manifest = String::from(
+        r#"<item id="nav" href="nav.xhtml" media-type="application/xhtml+xml" properties="nav"/>"#,
+    );
+    let mut spine = String::new();
+    let mut nav_entries = Vec::new();
+    for index in 0..chapter_directions.len() {
+        let number = index + 1;
+        let id = format!("c{number}");
+        let href = format!("text/ch{number}.xhtml");
+        let title = format!("Chapter {number}");
+        manifest.push_str(&format!(
+            r#"<item id="{id}" href="{href}" media-type="application/xhtml+xml"/>"#
+        ));
+        spine.push_str(&format!(r#"<itemref idref="{id}"/>"#));
+        nav_entries.push((href, title));
+    }
+    let nav_refs = nav_entries
+        .iter()
+        .map(|(href, title)| (href.as_str(), title.as_str()))
+        .collect::<Vec<_>>();
+    let writing_mode_metadata = primary_writing_mode
+        .map(|mode| format!(r#"<meta name="primary-writing-mode" content="{mode}"/>"#))
+        .unwrap_or_default();
+    let opf = package_with_language(language, "", &manifest, &spine, &writing_mode_metadata)
+        .replace(
+            "page-progression-direction=\"ltr\"",
+            &format!("page-progression-direction=\"{page_progression}\""),
+        );
+    let mut entries = vec![
+        Entry::text("EPUB/package.opf", opf),
+        Entry::text("EPUB/nav.xhtml", nav(&nav_refs)),
+    ];
+    for (index, direction) in chapter_directions.iter().enumerate() {
+        let number = index + 1;
+        let title = format!("Chapter {number}");
+        let marker = format!("AUTH_HORIZONTAL_DIRECTION_{number}");
+        let body_attrs = direction
+            .map(|direction| format!("dir=\"{direction}\""))
+            .unwrap_or_default();
+        let body = if local_bidi {
+            format!(r#"<p>{marker} <span dir="rtl">مرحبا</span></p>"#)
+        } else {
+            format!("<p>{marker}</p>")
+        };
+        entries.push(Entry::text(
+            format!("EPUB/text/ch{number}.xhtml"),
+            xhtml(&title, language, &body_attrs, &body, head_extras[index]),
+        ));
+    }
+    write_epub(entries)
+}
+
+pub fn horizontal_rtl_direction_pages() -> Vec<u8> {
+    horizontal_direction_book("en", "rtl", &[Some("rtl"), Some("rtl")], None, "", false)
+}
+
+pub fn horizontal_primary_mode_rl() -> Vec<u8> {
+    horizontal_direction_book("fa", "ltr", &[None], Some("horizontal-rl"), "", false)
+}
+
+pub fn horizontal_primary_mode_tb() -> Vec<u8> {
+    horizontal_direction_book("en", "ltr", &[None], Some("horizontal-tb"), "", false)
+}
+
+pub fn horizontal_ltr_with_rtl_progression() -> Vec<u8> {
+    horizontal_direction_book("en", "rtl", &[Some("ltr"), Some("ltr")], None, "", false)
+}
+
+pub fn horizontal_mixed_direction_tie() -> Vec<u8> {
+    horizontal_direction_book("fa", "rtl", &[Some("rtl"), Some("ltr")], None, "", false)
+}
+
+pub fn horizontal_mixed_direction_majority() -> Vec<u8> {
+    horizontal_direction_book(
+        "en",
+        "rtl",
+        &[Some("rtl"), Some("ltr"), Some("rtl")],
+        None,
+        "",
+        false,
+    )
+}
+
+pub fn horizontal_css_rtl_direction() -> Vec<u8> {
+    horizontal_direction_book(
+        "fa",
+        "rtl",
+        &[None, None],
+        None,
+        "<style>body{direction:rtl}</style>",
+        false,
+    )
+}
+
+pub fn horizontal_css_scoped_and_conditional_direction() -> Vec<u8> {
+    horizontal_direction_book_with_head_extras(
+        "en",
+        "rtl",
+        &[None, None],
+        None,
+        &[
+            "<style>body.foo{direction:rtl}</style>",
+            "<style>@media screen { body { direction: rtl } }</style>",
+        ],
+        false,
+    )
+}
+
+pub fn horizontal_css_direction_only_on_one_document() -> Vec<u8> {
+    horizontal_direction_book_with_head_extras(
+        "en",
+        "rtl",
+        &[None, None],
+        None,
+        &["<style>body{direction:rtl}</style>", ""],
+        false,
+    )
+}
+
+pub fn horizontal_css_print_only_direction() -> Vec<u8> {
+    horizontal_direction_book(
+        "en",
+        "rtl",
+        &[None],
+        None,
+        "<style media=\"print\">body{direction:rtl}</style>",
+        false,
+    )
+}
+
+pub fn horizontal_local_bidi_text() -> Vec<u8> {
+    horizontal_direction_book("en", "ltr", &[Some("ltr")], None, "", true)
 }

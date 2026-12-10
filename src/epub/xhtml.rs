@@ -17,7 +17,9 @@ use super::navigation::has_token;
 use super::opf::{attr, local_name_ref};
 pub(super) use super::xhtml_validation::sanitize_unsupported_xhtml;
 use crate::WarningCollector;
-use crate::book::{Layout, PageProgression, SemanticDocument, Styles, WritingMode};
+use crate::book::{
+    ContentDocument, Direction, Layout, PageProgression, SemanticDocument, Styles, WritingMode,
+};
 use crate::css::inline_style_href_with_occupied_hrefs;
 use crate::error::{Error, Result};
 use crate::xhtml::path::normalize_path_lossy as normalize_path;
@@ -27,12 +29,16 @@ use crate::xhtml::scan::{
     html_tag_name_range_with_leading_space as html_tag_name_range,
 };
 
-fn combined_xhtml_semantics(source: &str) -> Result<(SemanticDocument, Option<WritingMode>)> {
+fn combined_xhtml_semantics(
+    source: &str,
+) -> Result<(SemanticDocument, Option<WritingMode>, Option<Direction>)> {
     let mut reader = Reader::from_reader(Cursor::new(source.as_bytes()));
     let mut buffer = Vec::new();
     let mut result = SemanticDocument::default();
     let mut html_mode = None;
     let mut body_mode = None;
+    let mut html_direction = None;
+    let mut body_direction = None;
     loop {
         match reader.read_event_into(&mut buffer)? {
             Event::Start(event) | Event::Empty(event) => {
@@ -50,8 +56,10 @@ fn combined_xhtml_semantics(source: &str) -> Result<(SemanticDocument, Option<Wr
                 }
                 if name.eq_ignore_ascii_case("html") && html_mode.is_none() {
                     html_mode = root_attribute_writing_mode(&event);
+                    html_direction = root_attribute_direction(&event);
                 } else if name.eq_ignore_ascii_case("body") && body_mode.is_none() {
                     body_mode = root_attribute_writing_mode(&event);
+                    body_direction = root_attribute_direction(&event);
                 }
             }
             Event::Eof => break,
@@ -59,7 +67,11 @@ fn combined_xhtml_semantics(source: &str) -> Result<(SemanticDocument, Option<Wr
         }
         buffer.clear();
     }
-    Ok((result, html_mode.or(body_mode)))
+    Ok((
+        result,
+        html_mode.or(body_mode),
+        body_direction.or(html_direction),
+    ))
 }
 
 pub(super) fn validate_local_resource_paths(source: &str, document_href: &str) -> Result<()> {
@@ -104,7 +116,7 @@ pub(super) fn validate_local_resource_paths(source: &str, document_href: &str) -
 
 #[allow(dead_code)]
 pub(super) fn parse_xhtml_semantics(source: &str) -> Result<SemanticDocument> {
-    combined_xhtml_semantics(source).map(|(semantic, _)| semantic)
+    combined_xhtml_semantics(source).map(|(semantic, _, _)| semantic)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -323,10 +335,13 @@ fn viewport_error(detail: &str) -> Error {
 }
 
 pub(super) fn infer_layout(
+    content: &[ContentDocument],
     styles: &Styles,
     page_progression: PageProgression,
     primary_writing_mode: Option<WritingMode>,
     document_writing_modes: &[Option<WritingMode>],
+    document_directions: &[Option<Direction>],
+    document_direction_styles: &[Vec<String>],
 ) -> Layout {
     let mut layout = Layout {
         page_progression,
@@ -339,14 +354,107 @@ pub(super) fn infer_layout(
     } else {
         layout.writing_mode = css_fallback_writing_mode(styles);
     }
-    layout.direction = styles
-        .computed
-        .iter()
-        .filter(|style| !selector_is_root_only(&style.selector) && style.direction.is_some())
-        .find_map(|style| style.direction)
-        .or_else(|| styles.computed.iter().find_map(|style| style.direction))
+    // Publication writing direction is separate from spine page progression.
+    // Only document roots vote, so nested bidi runs cannot flip EXTH 525.
+    layout.direction = dominant_document_direction(document_directions)
+        .or_else(|| css_document_direction(content, styles, document_direction_styles))
         .unwrap_or_default();
     layout
+}
+
+fn dominant_document_direction(document_directions: &[Option<Direction>]) -> Option<Direction> {
+    let mut rtl = 0usize;
+    let mut ltr = 0usize;
+    for direction in document_directions.iter().flatten() {
+        match direction {
+            Direction::Rtl => rtl += 1,
+            Direction::Ltr => ltr += 1,
+            Direction::Default => {}
+        }
+    }
+    if rtl + ltr == 0 {
+        None
+    } else if rtl > ltr {
+        Some(Direction::Rtl)
+    } else if ltr > rtl {
+        Some(Direction::Ltr)
+    } else {
+        // Conflicting explicit chapter directions have no publication-wide
+        // majority; preserve the default left-to-right horizontal mode.
+        Some(Direction::Default)
+    }
+}
+
+fn css_document_direction(
+    content: &[ContentDocument],
+    styles: &Styles,
+    document_direction_styles: &[Vec<String>],
+) -> Option<Direction> {
+    if content.len() != document_direction_styles.len() {
+        return None;
+    }
+    let directions = content
+        .iter()
+        .zip(document_direction_styles)
+        .map(|(document, direction_styles)| {
+            css_direction_for_document(document, direction_styles, styles)
+        })
+        .collect::<Option<Vec<_>>>()?;
+    let direction = *directions.first()?;
+    directions
+        .iter()
+        .all(|candidate| *candidate == direction)
+        .then_some(direction)
+}
+
+fn css_direction_for_document(
+    document: &ContentDocument,
+    direction_styles: &[String],
+    styles: &Styles,
+) -> Option<Direction> {
+    let referenced_hrefs = direction_styles
+        .iter()
+        .filter_map(|reference| resolve_path(&document.href, reference))
+        .map(|href| normalize_path(&href))
+        .collect::<HashSet<_>>();
+    let mut direction = None;
+    let mut found_stylesheet = false;
+    for sheet in &styles.sheets {
+        if !referenced_hrefs.contains(&normalize_path(&sheet.href)) {
+            continue;
+        }
+        found_stylesheet = true;
+        let source = sheet.source.to_ascii_lowercase();
+        if ["@media", "@supports", "@container", "@layer", "@import"]
+            .iter()
+            .any(|at_rule| source.contains(at_rule))
+        {
+            return None;
+        }
+        for rule in &sheet.rules {
+            let selector = rule.selector.trim().to_ascii_lowercase();
+            for declaration in &rule.declarations {
+                if declaration.property != "direction" {
+                    continue;
+                }
+                let candidate = match declaration.value.trim().to_ascii_lowercase().as_str() {
+                    "ltr" => Direction::Ltr,
+                    "rtl" => Direction::Rtl,
+                    _ => return None,
+                };
+                if selector != "body" && selector != "html" {
+                    // Other selectors require scope and cascade analysis that
+                    // this publication-wide fallback deliberately excludes.
+                    return None;
+                }
+                if direction.is_some_and(|current| current != candidate) {
+                    return None;
+                }
+                direction = Some(candidate);
+            }
+        }
+    }
+    found_stylesheet.then_some(direction).flatten()
 }
 
 fn css_fallback_writing_mode(styles: &Styles) -> WritingMode {
@@ -364,7 +472,7 @@ fn css_fallback_writing_mode(styles: &Styles) -> WritingMode {
 }
 
 fn dominant_writing_mode(document_writing_modes: &[Option<WritingMode>]) -> Option<WritingMode> {
-    let mut counts = [0usize; 3];
+    let mut counts = [0usize; 4];
     for writing_mode in document_writing_modes.iter().flatten() {
         counts[writing_mode_index(*writing_mode)] += 1;
     }
@@ -375,7 +483,8 @@ fn dominant_writing_mode(document_writing_modes: &[Option<WritingMode>]) -> Opti
     Some(
         match counts.iter().position(|count| *count == max).unwrap() {
             0 => WritingMode::HorizontalTb,
-            1 => WritingMode::VerticalRl,
+            1 => WritingMode::HorizontalRl,
+            2 => WritingMode::VerticalRl,
             _ => WritingMode::VerticalLr,
         },
     )
@@ -384,8 +493,9 @@ fn dominant_writing_mode(document_writing_modes: &[Option<WritingMode>]) -> Opti
 fn writing_mode_index(writing_mode: WritingMode) -> usize {
     match writing_mode {
         WritingMode::HorizontalTb => 0,
-        WritingMode::VerticalRl => 1,
-        WritingMode::VerticalLr => 2,
+        WritingMode::HorizontalRl => 1,
+        WritingMode::VerticalRl => 2,
+        WritingMode::VerticalLr => 3,
     }
 }
 
@@ -393,12 +503,12 @@ fn writing_mode_index(writing_mode: WritingMode) -> usize {
 pub(super) fn document_root_writing_mode(source: &str) -> Option<WritingMode> {
     combined_xhtml_semantics(source)
         .ok()
-        .and_then(|(_, writing_mode)| writing_mode)
+        .and_then(|(_, writing_mode, _)| writing_mode)
 }
 
 pub(super) fn parse_xhtml_semantics_and_document_root_writing_mode(
     source: &str,
-) -> Result<(SemanticDocument, Option<WritingMode>)> {
+) -> Result<(SemanticDocument, Option<WritingMode>, Option<Direction>)> {
     combined_xhtml_semantics(source)
 }
 
@@ -409,7 +519,7 @@ fn root_attribute_writing_mode(event: &BytesStart<'_>) -> Option<WritingMode> {
     style_value(&style, "writing-mode")
         .or_else(|| style_value(&style, "-webkit-writing-mode"))
         .or_else(|| style_value(&style, "-epub-writing-mode"))
-        .and_then(|value| parse_writing_mode(&value))
+        .and_then(|value| parse_css_writing_mode(&value))
         .or_else(|| {
             attr(event, "class")?.split_whitespace().find_map(|class| {
                 match class.to_ascii_lowercase().as_str() {
@@ -420,6 +530,25 @@ fn root_attribute_writing_mode(event: &BytesStart<'_>) -> Option<WritingMode> {
                 }
             })
         })
+}
+
+fn root_attribute_direction(event: &BytesStart<'_>) -> Option<Direction> {
+    let inline_style = attr(event, "style")
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    style_value(&inline_style, "direction")
+        .as_deref()
+        .and_then(parse_direction)
+        .or_else(|| attr(event, "dir").as_deref().and_then(parse_direction))
+}
+
+fn parse_direction(value: &str) -> Option<Direction> {
+    let value = value.split('!').next().unwrap_or(value).trim();
+    match value.to_ascii_lowercase().as_str() {
+        "ltr" => Some(Direction::Ltr),
+        "rtl" => Some(Direction::Rtl),
+        _ => None,
+    }
 }
 
 pub(super) fn is_primary_writing_mode_meta(event: &BytesStart<'_>) -> bool {
@@ -439,6 +568,16 @@ pub(super) fn is_primary_writing_mode_meta(event: &BytesStart<'_>) -> bool {
 pub(super) fn parse_writing_mode(value: &str) -> Option<WritingMode> {
     match value.trim().to_ascii_lowercase().as_str() {
         "horizontal-tb" | "horizontal-lr" => Some(WritingMode::HorizontalTb),
+        "horizontal-rl" => Some(WritingMode::HorizontalRl),
+        "vertical-rl" => Some(WritingMode::VerticalRl),
+        "vertical-lr" => Some(WritingMode::VerticalLr),
+        _ => None,
+    }
+}
+
+fn parse_css_writing_mode(value: &str) -> Option<WritingMode> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "horizontal-tb" | "horizontal-lr" => Some(WritingMode::HorizontalTb),
         "vertical-rl" => Some(WritingMode::VerticalRl),
         "vertical-lr" => Some(WritingMode::VerticalLr),
         _ => None,
@@ -446,6 +585,10 @@ pub(super) fn parse_writing_mode(value: &str) -> Option<WritingMode> {
 }
 
 pub(super) fn selector_is_root_only(selector: &str) -> bool {
+    selector_is_simple_document_element_only(selector, "html")
+}
+
+fn selector_is_simple_document_element_only(selector: &str, element: &str) -> bool {
     let selectors = selector
         .split(',')
         .map(str::trim)
@@ -454,7 +597,7 @@ pub(super) fn selector_is_root_only(selector: &str) -> bool {
     let all_root_only = selectors.fold(true, |all_root_only, selector| {
         has_selector = true;
         let selector = selector.to_ascii_lowercase();
-        let root_only = selector.strip_prefix("html").is_some_and(|remainder| {
+        let root_only = selector.strip_prefix(element).is_some_and(|remainder| {
             remainder.is_empty()
                 || (remainder
                     .chars()
@@ -474,6 +617,7 @@ pub(super) struct DocumentStyle {
     pub(super) reference: String,
     pub(super) resource_href: Option<String>,
     pub(super) inline_source: Option<String>,
+    pub(super) media: Option<String>,
 }
 
 /// Discover a document's stylesheet inputs in source order. Inline styles get
@@ -548,6 +692,7 @@ pub(super) fn document_styles_with_occupied_hrefs(
                 reference,
                 resource_href: Some(resource_href),
                 inline_source: Some(inline_source),
+                media: tag_attribute(source, start, tag_end, "media")?,
             });
             inline_index += 1;
             cursor = close_end + 1;
@@ -563,6 +708,7 @@ pub(super) fn document_styles_with_occupied_hrefs(
                         reference: href,
                         resource_href: None,
                         inline_source: None,
+                        media: tag_attribute(source, start, tag_end, "media")?,
                     });
                 }
             }

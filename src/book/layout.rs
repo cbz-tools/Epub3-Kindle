@@ -2,6 +2,7 @@
 pub enum WritingMode {
     #[default]
     HorizontalTb,
+    HorizontalRl,
     VerticalRl,
     VerticalLr,
 }
