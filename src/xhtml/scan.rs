@@ -42,20 +42,7 @@ fn ascii_bytes_eq_ignore_case(left: &[u8], right: &[u8]) -> bool {
 }
 
 pub(crate) fn html_tag_end(source: &str, start: usize) -> Option<usize> {
-    let bytes = source.as_bytes();
-    let mut cursor = start + 1;
-    let mut quote = None;
-    while cursor < bytes.len() {
-        match (quote, bytes[cursor]) {
-            (Some(expected), byte) if byte == expected => quote = None,
-            (Some(_), _) => {}
-            (None, b'"' | b'\'') => quote = Some(bytes[cursor]),
-            (None, b'>') => return Some(cursor),
-            (None, _) => {}
-        }
-        cursor = advance_char(source, cursor);
-    }
-    None
+    tag_end_bytes(source.as_bytes(), start)
 }
 
 pub(crate) fn html_tag_name_range(
@@ -333,7 +320,7 @@ impl<'a> Iterator for Tags<'a> {
         let bytes = self.source.as_bytes();
         while let Some(relative) = bytes[self.cursor..].iter().position(|byte| *byte == b'<') {
             let start = self.cursor + relative;
-            if let Some(next) = scanner_non_element_markup_end(bytes, start) {
+            if let Some(next) = non_element_markup_end(bytes, start) {
                 self.cursor = next;
                 continue;
             }
@@ -366,12 +353,9 @@ impl<'a> Iterator for Tags<'a> {
                 && (tag.name().eq_ignore_ascii_case("script")
                     || tag.name().eq_ignore_ascii_case("style"));
             if raw_text {
-                self.cursor = scanner_raw_text_element_end(
-                    bytes,
-                    end + 1,
-                    &self.source[name_start..name_end],
-                )
-                .map_or(bytes.len(), |(_, close_end)| close_end);
+                self.cursor =
+                    raw_text_element_end(bytes, end + 1, &self.source[name_start..name_end])
+                        .map_or(bytes.len(), |(_, close_end)| close_end);
             }
             return Some(tag);
         }
@@ -379,7 +363,11 @@ impl<'a> Iterator for Tags<'a> {
     }
 }
 
-fn scanner_non_element_markup_end(source: &[u8], start: usize) -> Option<usize> {
+/// Return the exclusive end of markup that cannot contain ordinary elements.
+/// Comments, CDATA, declarations, and processing instructions may contain
+/// `<...>`-shaped bytes; treating those bytes as DOM nodes corrupts the
+/// SKEL/FRAG parent context used by selectors.
+pub(crate) fn non_element_markup_end(source: &[u8], start: usize) -> Option<usize> {
     let remainder = source.get(start..)?;
     if remainder.starts_with(b"<!--") {
         return find_bytes(remainder, 4, b"-->").map(|offset| start + offset + 3);
@@ -391,12 +379,16 @@ fn scanner_non_element_markup_end(source: &[u8], start: usize) -> Option<usize> 
         .get(1)
         .is_some_and(|byte| matches!(byte, b'!' | b'?'))
     {
-        return html_tag_end(std::str::from_utf8(source).ok()?, start).map(|end| end + 1);
+        return tag_end_bytes(source, start).map(|end| end + 1);
     }
     None
 }
 
-fn scanner_raw_text_element_end(source: &[u8], start: usize, name: &str) -> Option<(usize, usize)> {
+pub(crate) fn raw_text_element_end(
+    source: &[u8],
+    start: usize,
+    name: &str,
+) -> Option<(usize, usize)> {
     let name = name.as_bytes();
     let mut cursor = start;
     while cursor + 2 + name.len() <= source.len() {
@@ -408,8 +400,7 @@ fn scanner_raw_text_element_end(source: &[u8], start: usize, name: &str) -> Opti
         {
             let boundary = source.get(cursor + 2 + name.len()).copied();
             if boundary.is_some_and(|byte| byte.is_ascii_whitespace() || byte == b'>') {
-                let source = std::str::from_utf8(source).ok()?;
-                let end = html_tag_end(source, cursor)?;
+                let end = tag_end_bytes(source, cursor)?;
                 return Some((cursor, end + 1));
             }
         }
@@ -424,4 +415,19 @@ fn find_bytes(source: &[u8], start: usize, needle: &[u8]) -> Option<usize> {
         .windows(needle.len())
         .position(|window| window == needle)
         .map(|offset| start + offset)
+}
+
+pub(crate) fn tag_end_bytes(bytes: &[u8], start: usize) -> Option<usize> {
+    let mut cursor = start + 1;
+    let mut quote = None;
+    while cursor < bytes.len() {
+        match quote {
+            Some(value) if bytes[cursor] == value => quote = None,
+            None if bytes[cursor] == b'"' || bytes[cursor] == b'\'' => quote = Some(bytes[cursor]),
+            None if bytes[cursor] == b'>' => return Some(cursor),
+            _ => {}
+        }
+        cursor += 1;
+    }
+    None
 }

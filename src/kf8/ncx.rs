@@ -20,7 +20,7 @@ pub struct Ncx {
     pub items: Vec<(String, String)>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 struct NcxNode {
     label: String,
     href: String,
@@ -41,20 +41,7 @@ impl Ncx {
         Self { items: flattened }
     }
 
-    /// Encode using the original navigation tree when one is available.  The
-    /// public `Ncx` shape remains the flat `(label, href)` API; this internal
-    /// path keeps hierarchy metadata out of that interface while still
-    /// emitting Kindle's optional 21/22/23 fields.
-    pub(crate) fn encode_pair_with_position_map_and_navigation(
-        &self,
-        position_map: &PositionMap,
-        sections: &[KindleSection],
-        navigation: &[KindleNavigationItem],
-    ) -> Result<EncodedIndexWithCtoc> {
-        self.encode_pair_with_position_map_inner(position_map, sections, Some(navigation))
-    }
-
-    fn tbs_entries(&self, navigation: Option<&[KindleNavigationItem]>) -> Result<Vec<TbsEntry>> {
+    fn tbs_entries(&self, navigation: Option<&[KindleNavigationItem]>) -> Vec<TbsEntry> {
         let mut entries = if let Some(navigation) = navigation.filter(|items| !items.is_empty()) {
             let mut seeds = Vec::new();
             flatten_tbs_seeds(navigation, 0, None, &mut seeds);
@@ -76,52 +63,18 @@ impl Ncx {
         for (index, seed) in entries.iter_mut().enumerate() {
             seed.entry.index = index;
         }
-        Ok(entries.into_iter().map(|seed| seed.entry).collect())
+        entries.into_iter().map(|seed| seed.entry).collect()
     }
+}
 
-    pub(crate) fn indexing_tbs_with_position_map(
-        &self,
-        position_map: &PositionMap,
-        sections: &[KindleSection],
-        text_record_lengths: &[usize],
-        navigation: Option<&[KindleNavigationItem]>,
-    ) -> Result<(u8, Vec<Vec<u8>>)> {
-        let nodes = self.position_nodes(position_map, sections, navigation)?;
-        let entries = self
-            .tbs_entries(navigation)?
-            .into_iter()
-            .map(|mut entry| {
-                let final_index = nodes
-                    .iter()
-                    .position(|node| node.original_index == entry.index)
-                    .unwrap_or(entry.index);
-                entry.index = final_index;
-                entry.parent = entry.parent.map(|parent| {
-                    nodes
-                        .iter()
-                        .position(|node| node.original_index == parent)
-                        .unwrap_or(parent)
-                });
-                (final_index, entry)
-            })
-            .collect::<Vec<_>>();
-        let mut entries_by_index = entries;
-        entries_by_index.sort_by_key(|(index, _)| *index);
-        if entries_by_index.len() != nodes.len() {
-            return Err(crate::error::Error::Output(
-                "TBS entries do not match PositionMap navigation entries".to_owned(),
-            ));
-        }
-        let entries = entries_by_index
-            .into_iter()
-            .zip(nodes)
-            .map(|((_, mut entry), node)| {
-                entry.start = node.start as usize;
-                entry.length = node.end.saturating_sub(node.start) as usize;
-                entry
-            })
-            .collect::<Vec<_>>();
-        let indexing_data = collect_indexing_data(&entries, text_record_lengths)?;
+pub(super) struct PositionedNavigation {
+    nodes: Vec<OrderedMapNode>,
+    tbs_entries: Vec<TbsEntry>,
+}
+
+impl PositionedNavigation {
+    pub(super) fn indexing_tbs(&self, text_record_lengths: &[usize]) -> Result<(u8, Vec<Vec<u8>>)> {
+        let indexing_data = collect_indexing_data(&self.tbs_entries, text_record_lengths)?;
         match calculate_all_tbs(&indexing_data, 8) {
             Ok(tbs) => Ok((8, tbs)),
             Err(TbsEncodingError::NegativeStrandIndex) => {
@@ -132,13 +85,8 @@ impl Ncx {
         }
     }
 
-    fn encode_pair_with_position_map_inner(
-        &self,
-        position_map: &PositionMap,
-        sections: &[KindleSection],
-        navigation: Option<&[KindleNavigationItem]>,
-    ) -> Result<EncodedIndexWithCtoc> {
-        let nodes = self.position_nodes(position_map, sections, navigation)?;
+    pub(super) fn encode_ncx(&self, sections: &[KindleSection]) -> Result<EncodedIndexWithCtoc> {
+        let nodes = &self.nodes;
         if nodes.is_empty() {
             return Ok((Vec::new(), Vec::new(), Vec::new()));
         }
@@ -147,7 +95,7 @@ impl Ncx {
                 "NCX entry count exceeds u32".to_owned(),
             ));
         }
-        if !nodes.is_empty() && sections.is_empty() {
+        if sections.is_empty() {
             return Err(crate::error::Error::Output(
                 "NCX entries require at least one XHTML section".to_owned(),
             ));
@@ -173,7 +121,7 @@ impl Ncx {
                 ),
             ];
             // Parent/child tags refer to final binary NCX record indexes, not
-            // semantic navigation IDs or pre-sort positions.
+            // semantic navigation IDs.
             if hierarchical {
                 if let Some(parent) = node.node.parent {
                     tags.push((
@@ -214,18 +162,17 @@ impl Ncx {
         let (main, details) = encode_index_pair(&entries, &tag_definitions, ctoc_count)?;
         Ok((main, details, ctoc))
     }
+}
 
-    fn position_nodes(
+impl Ncx {
+    pub(super) fn position_navigation(
         &self,
         position_map: &PositionMap,
-        sections: &[KindleSection],
         navigation: Option<&[KindleNavigationItem]>,
-    ) -> Result<Vec<OrderedMapNode>> {
-        let semantic_nodes = semantic_ncx_nodes(&self.items, navigation);
-        let nodes = semantic_nodes
+    ) -> Result<PositionedNavigation> {
+        let mut nodes = semantic_ncx_nodes(&self.items, navigation)
             .into_iter()
-            .enumerate()
-            .map(|(original_index, node)| {
+            .map(|node| {
                 let resolved = position_map.resolve(&node.href)?;
                 let end = position_map
                     .section_end(resolved.section_index)
@@ -233,7 +180,6 @@ impl Ncx {
                         crate::error::Error::Output("NCX section has no range".to_owned())
                     })?;
                 Ok(OrderedMapNode {
-                    original_index,
                     node,
                     start: resolved.rendered_offset.min(end),
                     end,
@@ -242,37 +188,26 @@ impl Ncx {
             })
             .collect::<Result<Vec<_>>>()?;
 
-        // Preserve the source navigation traversal order.  A breadth/depth
-        // sort changes the semantic order of a nested TOC (parent, sibling,
-        // child) even though the hierarchy fields still look plausible.
-        // The source-order vector is already the order used by TBS and the
-        // source navigation tree, so only remap the hierarchy indexes below.
-        let order = (0..nodes.len()).collect::<Vec<_>>();
-        let mut final_index = vec![0usize; nodes.len()];
-        // Establish Kindle's final binary order before remapping semantic
-        // parent/first_child/last_child references to final record indexes.
-        for (index, &old_index) in order.iter().enumerate() {
-            final_index[old_index] = index;
+        // Source traversal order is the final binary order, including duplicate targets.
+        // TBS still uses the original tree's depth and parent data when NCX falls
+        // back to its public flat items (for example, after label normalization).
+        let mut tbs_entries = self.tbs_entries(navigation);
+        if tbs_entries.len() != nodes.len() {
+            return Err(crate::error::Error::Output(
+                "TBS entries do not match PositionMap navigation entries".to_owned(),
+            ));
         }
-        let mut ordered = order
-            .into_iter()
-            .map(|old_index| {
-                let mut node = nodes[old_index].clone();
-                node.node.parent = node.node.parent.map(|parent| final_index[parent]);
-                node.node.first_child = node.node.first_child.map(|child| final_index[child]);
-                node.node.last_child = node.node.last_child.map(|child| final_index[child]);
-                node
-            })
-            .collect::<Vec<_>>();
-        apply_ncx_ranges(&mut ordered, position_map.document_end());
-        let _ = sections;
-        Ok(ordered)
+        apply_ncx_ranges(&mut nodes, position_map.document_end());
+        for (entry, node) in tbs_entries.iter_mut().zip(&nodes) {
+            entry.start = node.start as usize;
+            entry.length = node.end.saturating_sub(node.start) as usize;
+        }
+        Ok(PositionedNavigation { nodes, tbs_entries })
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 struct OrderedMapNode {
-    original_index: usize,
     node: NcxNode,
     start: u32,
     end: u32,
@@ -280,12 +215,28 @@ struct OrderedMapNode {
 }
 
 fn apply_ncx_ranges(nodes: &mut [OrderedMapNode], logical_end: u32) {
-    for index in 0..nodes.len() {
-        let boundary = ((index + 1)..nodes.len())
-            .find(|&next| nodes[next].node.depth <= nodes[index].node.depth)
-            .map(|next| nodes[next].start)
-            .unwrap_or(logical_end);
-        nodes[index].end = boundary.max(nodes[index].start);
+    let mut next_boundaries: Vec<(usize, u32)> = Vec::new();
+    for node in nodes.iter_mut().rev() {
+        let depth = node.node.depth;
+        // A deeper node cannot end this range, or end an earlier range
+        // without passing the nearer node at the current depth first.
+        while next_boundaries
+            .last()
+            .is_some_and(|&(next_depth, _)| next_depth > depth)
+        {
+            next_boundaries.pop();
+        }
+        let boundary = next_boundaries
+            .last()
+            .map_or(logical_end, |&(_, start)| start);
+        node.end = boundary.max(node.start);
+        if next_boundaries
+            .last()
+            .is_some_and(|&(next_depth, _)| next_depth == depth)
+        {
+            next_boundaries.pop();
+        }
+        next_boundaries.push((depth, node.start));
     }
 }
 

@@ -9,9 +9,8 @@ use std::collections::HashMap;
 use super::format::{to_base32, to_base32_fixed};
 use super::resource::{is_binary_resource, is_css_resource, is_font_resource, is_image_resource};
 use crate::css::{
-    SYNTHETIC_INLINE_CSS_PROPERTY, advance_css_char, css_function_at, css_import_spans,
-    css_import_targets, is_remote_reference, skip_css_comment, skip_css_space_comments,
-    skip_css_string, traverse_css_dependencies,
+    SYNTHETIC_INLINE_CSS_PROPERTY, css_import_spans, css_import_targets, css_url_spans,
+    is_remote_reference, traverse_css_dependencies,
 };
 use crate::kindle::{KindleResource as Resource, KindleSection};
 use crate::xhtml::path::{normalize_path, resolve_path};
@@ -301,102 +300,6 @@ pub(crate) fn rewrite_css_urls(
     }
     result.push_str(&source[cursor..]);
     result
-}
-
-#[derive(Debug, Clone, Copy)]
-struct CssUrlSpan {
-    start: usize,
-    target_start: usize,
-    target_end: usize,
-    close_end: usize,
-    quote: Option<u8>,
-    preserve_wrappers: bool,
-}
-
-fn css_url_spans(source: &str) -> Vec<CssUrlSpan> {
-    let bytes = source.as_bytes();
-    let mut spans = Vec::new();
-    let mut cursor = 0;
-    while cursor < bytes.len() {
-        if bytes[cursor] == b'/' && bytes.get(cursor + 1) == Some(&b'*') {
-            cursor = skip_css_comment(source, cursor).unwrap_or(bytes.len());
-            continue;
-        }
-        if matches!(bytes[cursor], b'\'' | b'\"') {
-            cursor = skip_css_string(source, cursor).unwrap_or(bytes.len());
-            continue;
-        }
-        if css_function_at(source, cursor, "url") && bytes.get(cursor + 3) == Some(&b'(') {
-            if let Some(span) = parse_css_url_span(source, cursor) {
-                cursor = span.close_end;
-                spans.push(span);
-                continue;
-            }
-        }
-        cursor = advance_css_char(source, cursor);
-    }
-    spans
-}
-
-fn parse_css_url_span(source: &str, start: usize) -> Option<CssUrlSpan> {
-    let open = start.checked_add(3)?;
-    if source.as_bytes().get(open) != Some(&b'(') {
-        return None;
-    }
-    let (mut cursor, mut preserve_wrappers) = skip_css_space_comments(source, open + 1)?;
-    if source
-        .as_bytes()
-        .get(cursor)
-        .is_some_and(|byte| *byte == b'\'' || *byte == b'\"')
-    {
-        let quote_end = skip_css_string(source, cursor)?;
-        let target_start = cursor + 1;
-        let target_end = quote_end.checked_sub(1)?;
-        let (close, trailing_comments) = skip_css_space_comments(source, quote_end)?;
-        preserve_wrappers |= trailing_comments;
-        if source.as_bytes().get(close) != Some(&b')') {
-            return None;
-        }
-        return Some(CssUrlSpan {
-            start,
-            target_start,
-            target_end,
-            close_end: close + 1,
-            quote: Some(source.as_bytes()[cursor]),
-            preserve_wrappers,
-        });
-    }
-
-    let target_start = cursor;
-    while cursor < source.len() {
-        let byte = source.as_bytes()[cursor];
-        if byte == b')' {
-            break;
-        }
-        if byte.is_ascii_whitespace()
-            || (byte == b'/' && source.as_bytes().get(cursor + 1) == Some(&b'*'))
-        {
-            break;
-        }
-        cursor = advance_css_char(source, cursor);
-    }
-    let target_end = cursor;
-    if target_end == target_start {
-        return None;
-    }
-    let (close, trailing_comments) = skip_css_space_comments(source, cursor)?;
-    preserve_wrappers |= trailing_comments;
-    if source.as_bytes().get(close) != Some(&b')') {
-        return None;
-    }
-    Some(CssUrlSpan {
-        start,
-        target_start,
-        target_end,
-        close_end: close + 1,
-        quote: None,
-        preserve_wrappers,
-    })
 }
 
 fn rewrite_css_imports(

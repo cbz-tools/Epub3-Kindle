@@ -32,15 +32,16 @@ pub(super) fn validate_and_parse_styles(
         }
         let source = std::str::from_utf8(&resource.data)
             .expect("EPUB CSS resources are normalized to UTF-8");
-        if !resource
+        let stylesheet_path = (!resource
             .properties
             .iter()
-            .any(|property| property == SYNTHETIC_INLINE_CSS_PROPERTY)
-        {
-            let stylesheet_path = resolve_href(base, &resource.href);
-            super::super::css::validate_local_resource_paths(source, &stylesheet_path)?;
-        }
-        super::super::css::warn_remote_css_references(source, warnings)?;
+            .any(|property| property == SYNTHETIC_INLINE_CSS_PROPERTY))
+        .then(|| resolve_href(base, &resource.href));
+        super::super::css::validate_resource_paths_and_warn_remote(
+            source,
+            stylesheet_path.as_deref(),
+            warnings,
+        )?;
         super::super::css::validate_kf8_css_with_warnings(source, warnings)?;
         styles
             .sheets

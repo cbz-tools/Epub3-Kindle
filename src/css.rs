@@ -125,10 +125,38 @@ fn parse_css_import_span(source: &str, start: usize) -> Option<CssImportSpan> {
 }
 
 #[derive(Debug, Clone, Copy)]
-struct CssUrlSpan {
-    target_start: usize,
-    target_end: usize,
-    close_end: usize,
+pub(crate) struct CssUrlSpan {
+    pub(crate) start: usize,
+    pub(crate) target_start: usize,
+    pub(crate) target_end: usize,
+    pub(crate) close_end: usize,
+    pub(crate) quote: Option<u8>,
+    pub(crate) preserve_wrappers: bool,
+}
+
+pub(crate) fn css_url_spans(source: &str) -> Vec<CssUrlSpan> {
+    let bytes = source.as_bytes();
+    let mut spans = Vec::new();
+    let mut cursor = 0;
+    while cursor < bytes.len() {
+        if bytes[cursor] == b'/' && bytes.get(cursor + 1) == Some(&b'*') {
+            cursor = skip_css_comment(source, cursor).unwrap_or(bytes.len());
+            continue;
+        }
+        if matches!(bytes[cursor], b'\'' | b'\"') {
+            cursor = skip_css_string(source, cursor).unwrap_or(bytes.len());
+            continue;
+        }
+        if css_function_at(source, cursor, "url") && bytes.get(cursor + 3) == Some(&b'(') {
+            if let Some(span) = parse_css_url_span(source, cursor) {
+                cursor = span.close_end;
+                spans.push(span);
+                continue;
+            }
+        }
+        cursor = advance_css_char(source, cursor);
+    }
+    spans
 }
 
 fn parse_css_url_span(source: &str, start: usize) -> Option<CssUrlSpan> {
@@ -136,7 +164,7 @@ fn parse_css_url_span(source: &str, start: usize) -> Option<CssUrlSpan> {
     if source.as_bytes().get(open) != Some(&b'(') {
         return None;
     }
-    let (mut cursor, _) = skip_css_space_comments(source, open + 1)?;
+    let (mut cursor, mut preserve_wrappers) = skip_css_space_comments(source, open + 1)?;
     if source
         .as_bytes()
         .get(cursor)
@@ -145,22 +173,28 @@ fn parse_css_url_span(source: &str, start: usize) -> Option<CssUrlSpan> {
         let quote_end = skip_css_string(source, cursor)?;
         let target_start = cursor + 1;
         let target_end = quote_end.checked_sub(1)?;
-        let (close, _) = skip_css_space_comments(source, quote_end)?;
+        let (close, trailing_wrappers) = skip_css_space_comments(source, quote_end)?;
+        preserve_wrappers |= trailing_wrappers;
         if source.as_bytes().get(close) != Some(&b')') {
             return None;
         }
         return Some(CssUrlSpan {
+            start,
             target_start,
             target_end,
             close_end: close + 1,
+            quote: Some(source.as_bytes()[cursor]),
+            preserve_wrappers,
         });
     }
 
     let target_start = cursor;
     while cursor < source.len() {
         let byte = source.as_bytes()[cursor];
-        if byte == b')'
-            || byte.is_ascii_whitespace()
+        if byte == b')' {
+            break;
+        }
+        if byte.is_ascii_whitespace()
             || (byte == b'/' && source.as_bytes().get(cursor + 1) == Some(&b'*'))
         {
             break;
@@ -171,14 +205,18 @@ fn parse_css_url_span(source: &str, start: usize) -> Option<CssUrlSpan> {
     if target_end == target_start {
         return None;
     }
-    let (close, _) = skip_css_space_comments(source, cursor)?;
+    let (close, trailing_wrappers) = skip_css_space_comments(source, cursor)?;
+    preserve_wrappers |= trailing_wrappers;
     if source.as_bytes().get(close) != Some(&b')') {
         return None;
     }
     Some(CssUrlSpan {
+        start,
         target_start,
         target_end,
         close_end: close + 1,
+        quote: None,
+        preserve_wrappers,
     })
 }
 

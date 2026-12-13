@@ -155,11 +155,15 @@ fn is_at_rule_prelude(source: &str, start: usize, boundary: usize) -> Result<boo
 }
 
 pub(super) fn validate_local_resource_paths(source: &str, stylesheet_href: &str) -> Result<()> {
-    for target in css_url_targets(source, 0, source.len())? {
-        if is_fragment_only_reference(&target) {
+    validate_local_resource_targets(&css_url_targets(source, 0, source.len())?, stylesheet_href)
+}
+
+fn validate_local_resource_targets(targets: &[String], stylesheet_href: &str) -> Result<()> {
+    for target in targets {
+        if is_fragment_only_reference(target) {
             continue;
         }
-        if !is_external_reference(&target) && resolve_path(stylesheet_href, &target).is_none() {
+        if !is_external_reference(target) && resolve_path(stylesheet_href, target).is_none() {
             return Err(Error::InvalidEpub(format!(
                 "CSS resource path {target} escapes the EPUB root"
             )));
@@ -339,12 +343,22 @@ pub(super) fn warn_remote_css_references(
     source: &str,
     warnings: &mut WarningCollector,
 ) -> Result<()> {
+    validate_resource_paths_and_warn_remote(source, None, warnings)
+}
+
+pub(super) fn validate_resource_paths_and_warn_remote(
+    source: &str,
+    stylesheet_href: Option<&str>,
+    warnings: &mut WarningCollector,
+) -> Result<()> {
+    let targets = css_url_targets(source, 0, source.len())?;
+    if let Some(href) = stylesheet_href {
+        validate_local_resource_targets(&targets, href)?;
+    }
     let has_remote_import = css_import_spans(source)
         .iter()
         .any(|span| is_remote_reference(&source[span.target_start..span.target_end]));
-    let has_remote_url = css_url_targets(source, 0, source.len())?
-        .iter()
-        .any(|target| is_remote_reference(target));
+    let has_remote_url = targets.iter().any(|target| is_remote_reference(target));
     if has_remote_import || has_remote_url {
         warnings.add_once(
             WarningCode::W004,

@@ -10,11 +10,12 @@ impl TextRecord {
     /// never reset per section because PalmDOC decoded text and RawML use one
     /// continuous global stream. FRAG tag-6 `start`/`length` are separate
     /// document-local fragment-payload-stream coordinates.
-    /// Build fixed decoded records directly from the logical stream chunks.
-    /// This avoids materializing a second concatenated RawML Vec just to split
-    /// it back into the same 4096-byte records.
-    pub fn split_chunks(chunks: &[&[u8]]) -> Vec<Self> {
-        let total_length = chunks.iter().map(|chunk| chunk.len()).sum::<usize>();
+    /// Consume logical stream chunks in order so the source allocations can be
+    /// released as records are built, without creating a concatenated RawML Vec.
+    pub fn split_chunks(
+        chunks: impl IntoIterator<Item = Vec<u8>>,
+        total_length: usize,
+    ) -> Vec<Self> {
         if total_length == 0 {
             return Vec::new();
         }

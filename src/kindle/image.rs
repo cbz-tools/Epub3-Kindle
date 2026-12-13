@@ -105,7 +105,7 @@ pub(crate) fn normalize_small_cover_png(
 ) -> Result<(Vec<u8>, Option<Vec<u8>>)> {
     let image = decode_image(data, "image/png")?;
     let thumbnail = make_thumbnail(&image);
-    let rgb = flatten_on_white(&image);
+    let rgb = flatten_on_white(image);
     let encoded = encode_rgb(&rgb, COVER_JPEG_QUALITY)?;
     Ok((encoded, thumbnail))
 }
@@ -114,9 +114,9 @@ fn decode_source(data: &[u8], media_type: &str) -> Result<RgbImage> {
     let expected = expected_format(media_type)?;
     let image = decode_image_with_orientation(data, media_type, true)?;
     if expected == ImageFormat::Png {
-        Ok(flatten_on_white(&image))
+        Ok(flatten_on_white(image))
     } else {
-        Ok(image.to_rgb8())
+        Ok(image.into_rgb8())
     }
 }
 
@@ -176,9 +176,12 @@ fn expected_format(media_type: &str) -> Result<ImageFormat> {
     Ok(expected)
 }
 
-fn flatten_on_white(image: &DynamicImage) -> RgbImage {
-    let rgba = image.to_rgba8();
-    let mut rgb = RgbImage::new(image.width(), image.height());
+fn flatten_on_white(image: DynamicImage) -> RgbImage {
+    if let DynamicImage::ImageRgb8(rgb) = image {
+        return rgb;
+    }
+    let rgba = image.into_rgba8();
+    let mut rgb = RgbImage::new(rgba.width(), rgba.height());
     for (source, destination) in rgba.pixels().zip(rgb.pixels_mut()) {
         let alpha = u16::from(source[3]);
         for channel in 0..3 {

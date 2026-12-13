@@ -355,6 +355,14 @@ fn apply_metadata_element(result: &mut ParsedOpf, element: MetadataElement) {
     if value.is_empty() {
         return;
     }
+    if matches!(element.namespace, MetadataNamespace::DublinCore)
+        && element.name == "language"
+        && element.refines.is_none()
+        && result.metadata.language.is_none()
+    {
+        // EPUB 3 defines the first dc:language in document order as primary.
+        result.metadata.language = Some(value.clone());
+    }
     if element.name == "meta" {
         if let Some(field) = element.legacy_kind {
             apply_metadata_meta(result, field, &value);
@@ -469,12 +477,16 @@ fn finalize_metadata(metadata: &mut Metadata) {
         } else {
             (None, None)
         };
-    let language = records
-        .iter()
-        .rev()
-        .find(|record| property_matches(&record.property, "language") && record.refines.is_none())
-        .map(|record| record.value.clone())
-        .or_else(|| metadata.language.clone());
+    let language = metadata.language.clone().or_else(|| {
+        // Retain the existing fallback for inputs without a dc:language.
+        records
+            .iter()
+            .rev()
+            .find(|record| {
+                property_matches(&record.property, "language") && record.refines.is_none()
+            })
+            .map(|record| record.value.clone())
+    });
     let identifier = records
         .iter()
         .rev()

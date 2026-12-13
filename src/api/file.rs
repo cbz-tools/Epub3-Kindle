@@ -2,7 +2,7 @@ use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use super::conversion::build_kf8;
+use super::conversion::{build_parsed_kf8, parse_book};
 use super::warnings::ConversionOutcome;
 use crate::{ConvertOptions, Error, OutputFormat, Result, mobi};
 
@@ -75,9 +75,10 @@ pub fn convert_with_warnings(
         path: format!("reading input EPUB {}", input.display()),
         source,
     })?;
-    let (kf8_book, warnings) = build_kf8(&input_bytes, options.compression)?;
-    // Parsing materializes all data needed by the Kindle representation.
+    let (book, warnings) = parse_book(&input_bytes)?;
+    // Parsing owns its result; normalize and build without retaining the ZIP bytes.
     drop(input_bytes);
+    let (kf8_book, warnings) = build_parsed_kf8(book, options.compression, warnings)?;
 
     let (temporary, file) = create_temporary_file(output)?;
     let write_result = (|| {

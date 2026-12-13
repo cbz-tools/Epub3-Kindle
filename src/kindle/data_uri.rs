@@ -19,6 +19,9 @@ const MAX_INLINE_IMAGE_BYTES: usize = 30_000_000;
 const MAX_INLINE_IMAGE_DIMENSION: u32 = 16_384;
 const MAX_INLINE_IMAGE_PIXELS: u64 = 16_777_216;
 const MAX_INLINE_IMAGE_DECODED_BYTES: u64 = 64 * 1024 * 1024;
+// Keep at most one precisely matched URI, without retaining large payloads.
+const MAX_CACHED_URI_BYTES: usize = 64 * 1024;
+type LastInlineImage = Option<(String, String)>;
 
 pub(crate) fn materialize_data_images(
     sections: &mut [KindleSection],
@@ -33,23 +36,26 @@ pub(crate) fn materialize_data_images(
         .iter()
         .map(|resource| resource.id.clone())
         .collect::<HashSet<_>>();
-    let mut synthetic_by_payload = HashMap::<(String, Vec<u8>), String>::new();
+    let mut last_inline_image = None;
 
     for section in sections {
-        section.source_xhtml = rewrite_xhtml(
+        if let Some(rewritten) = rewrite_xhtml(
             &section.source_xhtml,
             &section.href,
             resources,
-            &mut synthetic_by_payload,
+            &mut last_inline_image,
             &mut occupied_hrefs,
             &mut occupied_ids,
-        );
+        ) {
+            section.source_xhtml = rewritten;
+        }
     }
     for index in 0..resources.len() {
         if !resources[index].media_type.eq_ignore_ascii_case("text/css") {
             continue;
         }
-        let source = String::from_utf8_lossy(&resources[index].data).into_owned();
+        let data = std::mem::take(&mut resources[index].data);
+        let source = String::from_utf8_lossy(&data);
         let href = resources[index].href.clone();
         let base_href = normalize_path(&href)
             .and_then(|href| synthetic_css_bases.get(&href))
@@ -59,13 +65,11 @@ pub(crate) fn materialize_data_images(
             &source,
             base_href,
             resources,
-            &mut synthetic_by_payload,
+            &mut last_inline_image,
             &mut occupied_hrefs,
             &mut occupied_ids,
         );
-        if let Some(rewritten) = rewritten {
-            resources[index].data = rewritten.into_bytes();
-        }
+        resources[index].data = rewritten.map_or(data, String::into_bytes);
     }
 }
 
@@ -102,10 +106,10 @@ fn rewrite_xhtml(
     source: &str,
     base_href: &str,
     resources: &mut Vec<KindleResource>,
-    synthetic_by_payload: &mut HashMap<(String, Vec<u8>), String>,
+    last_inline_image: &mut LastInlineImage,
     occupied_hrefs: &mut HashSet<String>,
     occupied_ids: &mut HashSet<String>,
-) -> String {
+) -> Option<String> {
     let mut result = None;
     let mut scan_cursor = 0;
     let mut output_cursor = 0;
@@ -180,7 +184,7 @@ fn rewrite_xhtml(
                     target,
                     base_href,
                     resources,
-                    synthetic_by_payload,
+                    last_inline_image,
                     occupied_hrefs,
                     occupied_ids,
                 )
@@ -190,7 +194,7 @@ fn rewrite_xhtml(
                     target,
                     base_href,
                     resources,
-                    synthetic_by_payload,
+                    last_inline_image,
                     occupied_hrefs,
                     occupied_ids,
                 )
@@ -210,20 +214,17 @@ fn rewrite_xhtml(
         }
         scan_cursor = tag_end + 1;
     }
-    result.map_or_else(
-        || source.to_owned(),
-        |mut value| {
-            value.push_str(&source[output_cursor..]);
-            value
-        },
-    )
+    result.map(|mut value| {
+        value.push_str(&source[output_cursor..]);
+        value
+    })
 }
 
 fn rewrite_data_reference(
     target: &str,
     base_href: &str,
     resources: &mut Vec<KindleResource>,
-    synthetic_by_payload: &mut HashMap<(String, Vec<u8>), String>,
+    last_inline_image: &mut LastInlineImage,
     occupied_hrefs: &mut HashSet<String>,
     occupied_ids: &mut HashSet<String>,
 ) -> Option<String> {
@@ -233,7 +234,7 @@ fn rewrite_data_reference(
     let Some(href) = materialize_image(
         target,
         resources,
-        synthetic_by_payload,
+        last_inline_image,
         occupied_hrefs,
         occupied_ids,
     ) else {
@@ -248,7 +249,7 @@ fn rewrite_css(
     source: &str,
     base_href: &str,
     resources: &mut Vec<KindleResource>,
-    synthetic_by_payload: &mut HashMap<(String, Vec<u8>), String>,
+    last_inline_image: &mut LastInlineImage,
     occupied_hrefs: &mut HashSet<String>,
     occupied_ids: &mut HashSet<String>,
 ) -> Option<String> {
@@ -276,7 +277,7 @@ fn rewrite_css(
                 let replacement = materialize_image(
                     target,
                     resources,
-                    synthetic_by_payload,
+                    last_inline_image,
                     occupied_hrefs,
                     occupied_ids,
                 )
@@ -344,20 +345,22 @@ fn is_css_whitespace(byte: u8) -> bool {
 fn materialize_image(
     uri: &str,
     resources: &mut Vec<KindleResource>,
-    synthetic_by_payload: &mut HashMap<(String, Vec<u8>), String>,
+    last_inline_image: &mut LastInlineImage,
     occupied_hrefs: &mut HashSet<String>,
     occupied_ids: &mut HashSet<String>,
 ) -> Option<String> {
+    if let Some((cached_uri, href)) = last_inline_image
+        && cached_uri.as_str() == uri
+    {
+        return Some(href.clone());
+    }
     let (media_type, data) = decode_image_data_uri(uri)?;
     if let Some(resource) = resources
         .iter()
         .find(|resource| resource.media_type == media_type && resource.data == data)
     {
+        cache_inline_image(last_inline_image, uri, &resource.href);
         return Some(resource.href.clone());
-    }
-    let key = (media_type.clone(), data.clone());
-    if let Some(href) = synthetic_by_payload.get(&key) {
-        return Some(href.clone());
     }
     let digest = fnv1a64(&data);
     let extension = media_type.rsplit('/').next().unwrap_or("bin");
@@ -383,12 +386,18 @@ fn materialize_image(
     resources.push(KindleResource {
         id,
         href: href.clone(),
-        media_type: media_type.clone(),
+        media_type,
         properties: Vec::new(),
         data,
     });
-    synthetic_by_payload.insert(key, href.clone());
+    cache_inline_image(last_inline_image, uri, &href);
     Some(href)
+}
+
+fn cache_inline_image(cache: &mut LastInlineImage, uri: &str, href: &str) {
+    if uri.len() <= MAX_CACHED_URI_BYTES {
+        *cache = Some((uri.to_owned(), href.to_owned()));
+    }
 }
 
 fn decode_image_data_uri(uri: &str) -> Option<(String, Vec<u8>)> {

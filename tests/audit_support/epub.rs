@@ -2368,14 +2368,27 @@ pub fn html_size_boundary(below: usize, at: usize) -> (Vec<u8>, Vec<u8>) {
     )
 }
 
-fn publication_language(language: &'static str) -> Vec<u8> {
+fn publication_language(language: &'static str, secondary: Option<&str>) -> Vec<u8> {
+    let additional = secondary
+        .map(|tag| format!("<dc:language>{tag}</dc:language>"))
+        .unwrap_or_default();
     let opf = package_with_language(
         language,
-        "",
+        &additional,
         r#"<item id="nav" href="nav.xhtml" media-type="application/xhtml+xml" properties="nav"/><item id="c1" href="text/ch1.xhtml" media-type="application/xhtml+xml"/>"#,
         r#"<itemref idref="c1"/>"#,
         "",
     );
+    // A vocabulary extension with the same local property name is not dc:language.
+    let opf = if secondary.is_some() {
+        opf.replacen(
+            "<dc:language>",
+            "<meta property=\"schema:language\">ja</meta><dc:language>",
+            1,
+        )
+    } else {
+        opf
+    };
     let marker = format!("AUTH_LANG_{language}");
     write_epub(vec![
         Entry::text("EPUB/package.opf", opf),
@@ -2423,8 +2436,13 @@ pub fn publication_languages() -> Vec<(&'static str, Vec<u8>)> {
         "und",
     ]
     .into_iter()
-    .map(|language| (language, publication_language(language)))
+    .map(|language| (language, publication_language(language, None)))
     .collect()
+}
+
+pub fn multilingual_publications() -> [(&'static str, Vec<u8>); 2] {
+    [("fa", "en"), ("en", "fa")]
+        .map(|(primary, secondary)| (primary, publication_language(primary, Some(secondary))))
 }
 
 pub fn html_file_count(count: usize) -> Vec<u8> {

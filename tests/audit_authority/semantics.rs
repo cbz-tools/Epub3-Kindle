@@ -37,6 +37,11 @@ fn language_expectation(source: &'static str) -> LanguageExpectation {
             marker: "AUTH_LANG_ja",
             locale: 0x0000_0011,
         },
+        "en" => LanguageExpectation {
+            source,
+            marker: "AUTH_LANG_en",
+            locale: 0x0000_0009,
+        },
         "en-US" => LanguageExpectation {
             source,
             marker: "AUTH_LANG_en-US",
@@ -253,7 +258,10 @@ fn dual_language_output(input: &[u8], label: &str) -> Vec<u8> {
 #[test]
 fn publication_language_is_preserved_in_target_metadata_without_contradiction() {
     // REQ: SEM-016
-    for (source, input) in epub::publication_languages() {
+    for (source, input) in epub::publication_languages()
+        .into_iter()
+        .chain(epub::multilingual_publications())
+    {
         let expected = language_expectation(source);
 
         let azw3 = memory::convert(&input, &plain()).expect("AZW3 language conversion");

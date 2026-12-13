@@ -57,44 +57,6 @@ pub(super) fn build_text_records(geometry: TextGeometry) -> Result<TextData> {
         rawml_length,
         library_thumbnail,
     } = geometry;
-    let mut stream_chunks = Vec::with_capacity(
-        section_parts
-            .iter()
-            .map(|parts| parts.fragments.len() + 1)
-            .sum::<usize>()
-            + css_flows.len()
-            + page_flows.len(),
-    );
-    for parts in &section_parts {
-        stream_chunks.push(parts.skeleton.as_slice());
-        stream_chunks.extend(parts.fragments.iter().map(Vec::as_slice));
-    }
-    stream_chunks.extend(css_flows.iter().map(Vec::as_slice));
-    stream_chunks.extend(page_flows.iter().map(Vec::as_slice));
-    let text_records = TextRecord::split_chunks(&stream_chunks);
-    drop(stream_chunks);
-    drop(css_flows);
-    let page_flow_lengths = page_flows.iter().map(Vec::len).collect::<Vec<_>>();
-    drop(page_flows);
-    let expected_record_count = rawml_length
-        .checked_add(4096 - 1)
-        .ok_or_else(|| crate::error::Error::Output("text length overflow".to_owned()))?
-        / 4096;
-    if text_records.len() != expected_record_count
-        || text_records
-            .iter()
-            .take(text_records.len().saturating_sub(1))
-            .any(|record| record.data.len() != 4096)
-    {
-        return Err(crate::error::Error::Output(
-            "PalmDOC text records do not match fixed 4096-byte coordinates".to_owned(),
-        ));
-    }
-    if text_records.len() > u16::MAX as usize {
-        return Err(crate::error::Error::Output(
-            "PalmDOC text record count exceeds u16".to_owned(),
-        ));
-    }
     let mut skel_offset = 0u32;
     let mut skel_entries = Vec::with_capacity(section_parts.len());
     let mut xhtml_length = 0usize;
@@ -133,7 +95,32 @@ pub(super) fn build_text_records(geometry: TextGeometry) -> Result<TextData> {
     let skel = Skel {
         entries: skel_entries,
     };
-    drop(section_parts);
+    let page_flow_lengths = page_flows.iter().map(Vec::len).collect::<Vec<_>>();
+    let stream_chunks = section_parts
+        .into_iter()
+        .flat_map(|parts| std::iter::once(parts.skeleton).chain(parts.fragments))
+        .chain(css_flows)
+        .chain(page_flows);
+    let text_records = TextRecord::split_chunks(stream_chunks, rawml_length);
+    let expected_record_count = rawml_length
+        .checked_add(4096 - 1)
+        .ok_or_else(|| crate::error::Error::Output("text length overflow".to_owned()))?
+        / 4096;
+    if text_records.len() != expected_record_count
+        || text_records
+            .iter()
+            .take(text_records.len().saturating_sub(1))
+            .any(|record| record.data.len() != 4096)
+    {
+        return Err(crate::error::Error::Output(
+            "PalmDOC text records do not match fixed 4096-byte coordinates".to_owned(),
+        ));
+    }
+    if text_records.len() > u16::MAX as usize {
+        return Err(crate::error::Error::Output(
+            "PalmDOC text record count exceeds u16".to_owned(),
+        ));
+    }
     let text_length = text_records
         .iter()
         .map(|record| record.data.len())
@@ -224,19 +211,15 @@ pub(super) fn build_indexes(book: &KindleBook, text: TextData) -> Result<Indexes
         .iter()
         .map(|record| record.data.len())
         .collect::<Vec<_>>();
-    let (_, indexing_tbs) = ncx.indexing_tbs_with_position_map(
-        &position_map,
-        &sections,
-        &text_record_lengths,
-        Some(&book.navigation),
-    )?;
+    let positioned_navigation = ncx.position_navigation(&position_map, Some(&book.navigation))?;
+    let (_, indexing_tbs) = positioned_navigation.indexing_tbs(&text_record_lengths)?;
     if indexing_tbs.len() != text_records.len() {
         return Err(crate::error::Error::Output(
             "TBS count does not match PalmDOC text record count".to_owned(),
         ));
     }
-    let (ncx_main, ncx_details, ncx_ctoc) = ncx
-        .encode_pair_with_position_map_and_navigation(&position_map, &sections, &book.navigation)
+    let (ncx_main, ncx_details, ncx_ctoc) = positioned_navigation
+        .encode_ncx(&sections)
         .map_err(|error| crate::error::Error::Output(format!("NCX: {error}")))?;
     let guide =
         Guide::from_positions(position_map.guide_positions(&book.landmarks, &book.navigation)?);

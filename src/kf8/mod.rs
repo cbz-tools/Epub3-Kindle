@@ -20,6 +20,7 @@ mod fragment;
 mod fragmentize;
 mod guide;
 mod indx;
+mod metadata;
 mod mobi_header;
 mod ncx;
 mod palmdoc;

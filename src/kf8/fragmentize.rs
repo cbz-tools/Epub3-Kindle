@@ -4,6 +4,7 @@
 //! insertion geometry. It does not define Kindle position coordinates; that
 //! mapping is the responsibility of `position`.
 
+use crate::xhtml::scan::{non_element_markup_end, raw_text_element_end, tag_end_bytes as tag_end};
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct FragmentContext {
     pub selector: String,
@@ -408,60 +409,6 @@ pub(crate) fn parse_elements(source: &[u8]) -> Vec<Element> {
     nodes
 }
 
-/// Return the exclusive end of markup that cannot contain ordinary elements.
-/// Comments, CDATA, declarations, and processing instructions may contain
-/// `<...>`-shaped bytes; treating those bytes as DOM nodes corrupts the
-/// SKEL/FRAG parent context used by selectors.
-pub(super) fn non_element_markup_end(source: &[u8], start: usize) -> Option<usize> {
-    let remainder = source.get(start..)?;
-    if remainder.starts_with(b"<!--") {
-        return find_bytes(remainder, 4, b"-->").map(|offset| start + offset + 3);
-    }
-    if remainder.starts_with(b"<![CDATA[") {
-        return find_bytes(remainder, 9, b"]]>").map(|offset| start + offset + 3);
-    }
-    if remainder
-        .get(1)
-        .is_some_and(|byte| matches!(byte, b'!' | b'?'))
-    {
-        return tag_end(source, start).map(|end| end + 1);
-    }
-    None
-}
-
-pub(super) fn raw_text_element_end(
-    source: &[u8],
-    start: usize,
-    name: &str,
-) -> Option<(usize, usize)> {
-    let name = name.as_bytes();
-    let mut cursor = start;
-    while cursor + 2 + name.len() <= source.len() {
-        if source[cursor] == b'<'
-            && source.get(cursor + 1) == Some(&b'/')
-            && source
-                .get(cursor + 2..cursor + 2 + name.len())
-                .is_some_and(|candidate| candidate.eq_ignore_ascii_case(name))
-        {
-            let boundary = source.get(cursor + 2 + name.len()).copied();
-            if boundary.is_some_and(|byte| byte.is_ascii_whitespace() || byte == b'>') {
-                let end = tag_end(source, cursor)?;
-                return Some((cursor, end + 1));
-            }
-        }
-        cursor += 1;
-    }
-    None
-}
-
-fn find_bytes(source: &[u8], start: usize, needle: &[u8]) -> Option<usize> {
-    source
-        .get(start..)?
-        .windows(needle.len())
-        .position(|window| window == needle)
-        .map(|offset| start + offset)
-}
-
 fn tag_name(tag: &[u8]) -> String {
     let mut cursor = 1;
     while cursor < tag.len() && matches!(tag[cursor], b'/' | b'!' | b'?') {
@@ -592,19 +539,4 @@ fn body_tag_name_range(bytes: &[u8], start: usize, end: usize) -> Option<(usize,
         cursor += 1;
     }
     (name_start < cursor).then_some((name_start, cursor, closing))
-}
-
-pub(super) fn tag_end(bytes: &[u8], start: usize) -> Option<usize> {
-    let mut cursor = start + 1;
-    let mut quote = None;
-    while cursor < bytes.len() {
-        match quote {
-            Some(value) if bytes[cursor] == value => quote = None,
-            None if bytes[cursor] == b'"' || bytes[cursor] == b'\'' => quote = Some(bytes[cursor]),
-            None if bytes[cursor] == b'>' => return Some(cursor),
-            _ => {}
-        }
-        cursor += 1;
-    }
-    None
 }

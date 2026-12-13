@@ -3,7 +3,7 @@
 //! This includes document styles, writing-mode hints, links, and supported EPUB
 //! semantic elements. KF8-specific XHTML rewriting belongs to `kf8::rawml`.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io::Cursor;
 
 use quick_xml::Reader;
@@ -18,7 +18,8 @@ use super::opf::{attr, local_name_ref};
 pub(super) use super::xhtml_validation::sanitize_unsupported_xhtml;
 use crate::WarningCollector;
 use crate::book::{
-    ContentDocument, Direction, Layout, PageProgression, SemanticDocument, Styles, WritingMode,
+    ContentDocument, Direction, Layout, PageProgression, SemanticDocument, StyleSheet, Styles,
+    WritingMode,
 };
 use crate::css::inline_style_href_with_occupied_hrefs;
 use crate::error::{Error, Result};
@@ -390,71 +391,104 @@ fn css_document_direction(
     styles: &Styles,
     document_direction_styles: &[Vec<String>],
 ) -> Option<Direction> {
-    if content.len() != document_direction_styles.len() {
+    if content.is_empty() || content.len() != document_direction_styles.len() {
         return None;
     }
-    let directions = content
-        .iter()
-        .zip(document_direction_styles)
-        .map(|(document, direction_styles)| {
-            css_direction_for_document(document, direction_styles, styles)
-        })
-        .collect::<Option<Vec<_>>>()?;
-    let direction = *directions.first()?;
-    directions
-        .iter()
-        .all(|candidate| *candidate == direction)
-        .then_some(direction)
-}
 
-fn css_direction_for_document(
-    document: &ContentDocument,
-    direction_styles: &[String],
-    styles: &Styles,
-) -> Option<Direction> {
-    let referenced_hrefs = direction_styles
-        .iter()
-        .filter_map(|reference| resolve_path(&document.href, reference))
-        .map(|href| normalize_path(&href))
-        .collect::<HashSet<_>>();
-    let mut direction = None;
-    let mut found_stylesheet = false;
+    // Resolve matching sheets once, but scan a sheet's contents lazily.
+    // A document without a usable direction can end the whole fallback.
+    let mut sheets_by_href = HashMap::<String, (Vec<&StyleSheet>, Option<CssDirection>)>::new();
     for sheet in &styles.sheets {
-        if !referenced_hrefs.contains(&normalize_path(&sheet.href)) {
-            continue;
-        }
-        found_stylesheet = true;
-        let source = sheet.source.to_ascii_lowercase();
-        if ["@media", "@supports", "@container", "@layer", "@import"]
+        sheets_by_href
+            .entry(normalize_path(&sheet.href))
+            .or_default()
+            .0
+            .push(sheet);
+    }
+
+    let mut publication_direction = CssDirection::Missing;
+    for (document, references) in content.iter().zip(document_direction_styles) {
+        let document_direction = references
             .iter()
-            .any(|at_rule| source.contains(at_rule))
-        {
+            .filter_map(|reference| resolve_path(&document.href, reference))
+            .filter_map(|href| {
+                let (sheets, summary) = sheets_by_href.get_mut(&normalize_path(&href))?;
+                Some(*summary.get_or_insert_with(|| {
+                    sheets
+                        .iter()
+                        .fold(CssDirection::Missing, |direction, sheet| {
+                            direction.merge(stylesheet_direction(sheet))
+                        })
+                }))
+            })
+            .fold(CssDirection::Missing, CssDirection::merge);
+        let CssDirection::Explicit(direction) = document_direction else {
+            return None;
+        };
+        publication_direction = publication_direction.merge(CssDirection::Explicit(direction));
+        if publication_direction == CssDirection::Unsupported {
             return None;
         }
-        for rule in &sheet.rules {
-            let selector = rule.selector.trim().to_ascii_lowercase();
-            for declaration in &rule.declarations {
-                if declaration.property != "direction" {
-                    continue;
-                }
-                let candidate = match declaration.value.trim().to_ascii_lowercase().as_str() {
-                    "ltr" => Direction::Ltr,
-                    "rtl" => Direction::Rtl,
-                    _ => return None,
-                };
-                if selector != "body" && selector != "html" {
-                    // Other selectors require scope and cascade analysis that
-                    // this publication-wide fallback deliberately excludes.
-                    return None;
-                }
-                if direction.is_some_and(|current| current != candidate) {
-                    return None;
-                }
-                direction = Some(candidate);
+    }
+    match publication_direction {
+        CssDirection::Explicit(direction) => Some(direction),
+        _ => None,
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CssDirection {
+    Missing,
+    Explicit(Direction),
+    Unsupported,
+}
+
+impl CssDirection {
+    fn merge(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Missing, value) | (value, Self::Missing) => value,
+            (Self::Explicit(left), Self::Explicit(right)) if left == right => self,
+            _ => Self::Unsupported,
+        }
+    }
+}
+
+fn stylesheet_direction(sheet: &StyleSheet) -> CssDirection {
+    let source = sheet.source.to_ascii_lowercase();
+    if ["@media", "@supports", "@container", "@layer", "@import"]
+        .iter()
+        .any(|at_rule| source.contains(at_rule))
+    {
+        return CssDirection::Unsupported;
+    }
+
+    let mut summary = CssDirection::Missing;
+    for rule in &sheet.rules {
+        let selector = rule.selector.trim();
+        for declaration in &rule.declarations {
+            if declaration.property != "direction" {
+                continue;
+            }
+            let value = declaration.value.trim();
+            let direction = if value.eq_ignore_ascii_case("ltr") {
+                Direction::Ltr
+            } else if value.eq_ignore_ascii_case("rtl") {
+                Direction::Rtl
+            } else {
+                return CssDirection::Unsupported;
+            };
+            if !selector.eq_ignore_ascii_case("body") && !selector.eq_ignore_ascii_case("html") {
+                // Other selectors require scope and cascade analysis that
+                // this publication-wide fallback deliberately excludes.
+                return CssDirection::Unsupported;
+            }
+            summary = summary.merge(CssDirection::Explicit(direction));
+            if summary == CssDirection::Unsupported {
+                return summary;
             }
         }
     }
-    found_stylesheet.then_some(direction).flatten()
+    summary
 }
 
 fn css_fallback_writing_mode(styles: &Styles) -> WritingMode {
