@@ -3,7 +3,10 @@ use std::path::Path;
 use epub3_kindle::{Compression, ConvertOptions, OutputFormat, WarningCode, file, memory};
 
 use crate::audit_support::epub;
-use crate::audit_support::palm::{PalmDb, assert_record_pointer};
+use crate::audit_support::palm::{
+    PalmDb, assert_record_pointer, parse_fdst, reconstruct_text, reconstruct_text_raw,
+};
+use crate::audit_support::semantic::{SourceModel, TargetProjection, decode_embed_number};
 use crate::audit_support::temp::TempDir;
 
 #[test]
@@ -20,6 +23,507 @@ fn conversion_is_deterministic_for_identical_input_and_options() {
         a, b,
         "same input/options must produce structurally comparable deterministic output"
     );
+}
+
+#[test]
+fn static_form_keeps_distinct_readable_controls_in_both_kf8_outputs() {
+    let input = epub::static_form_boundaries();
+    for (name, format) in [
+        ("AZW3", OutputFormat::Azw3),
+        ("Dual MOBI", OutputFormat::Mobi),
+    ] {
+        let tmp = TempDir::new("static-form-warning");
+        let src = tmp.write("input.epub", &input);
+        let extension = if format == OutputFormat::Azw3 {
+            "azw3"
+        } else {
+            "mobi"
+        };
+        let dst = tmp.path().join(format!("output.{extension}"));
+        let cli = std::process::Command::new(env!("CARGO_BIN_EXE_epub3-kindle"))
+            .arg(&src)
+            .arg("-o")
+            .arg(&dst)
+            .output()
+            .expect("run warning-bearing CLI conversion");
+        assert_eq!(
+            cli.status.code(),
+            Some(1),
+            "{name}: warning-bearing success exit status"
+        );
+        assert!(dst.is_file(), "{name}: warning-bearing output exists");
+        assert!(
+            String::from_utf8_lossy(&cli.stderr).contains("warning[W001]:"),
+            "{name}: CLI W001"
+        );
+        let outcome = memory::convert_with_warnings(
+            &input,
+            &ConvertOptions {
+                format,
+                compression: Compression::None,
+            },
+        )
+        .expect("form degradation must produce a warning-bearing output");
+        assert!(
+            outcome
+                .warnings()
+                .iter()
+                .any(|warning| warning.code == WarningCode::W001),
+            "{name}: W001"
+        );
+        let db = PalmDb::parse(outcome.value()).expect("independent PalmDB parse");
+        let kf8_index = if format == OutputFormat::Mobi {
+            db.mobi_header(0)
+                .unwrap()
+                .exth_u32(121)
+                .expect("Dual KF8 boundary") as usize
+        } else {
+            0
+        };
+        let header = db.mobi_header(kf8_index).expect("KF8 header");
+        assert!(header.version >= 8, "{name}: KF8 reading section");
+        let raw = String::from_utf8(
+            reconstruct_text(&db, &header).expect("independent KF8 text extraction"),
+        )
+        .unwrap();
+        let mut visible = String::new();
+        let mut in_tag = false;
+        for ch in raw.chars() {
+            match ch {
+                '<' => in_tag = true,
+                '>' if in_tag => in_tag = false,
+                _ if !in_tag => visible.push(ch),
+                _ => {}
+            }
+        }
+        assert!(
+            visible.contains("AUDIT_BEFORE AUDIT_FORM_LABEL AUDIT_FORM_BUTTON AUDIT_AFTER"),
+            "{name}: distinct controls and surrounding prose: {visible}"
+        );
+        assert!(
+            visible.contains("AUDIT_INLINE_PREAUDIT_INLINE_MIDAUDIT_INLINE_POST"),
+            "{name}: unrelated inline text"
+        );
+        assert!(
+            visible.contains("AUDIT_SINGLE_LABEL_END"),
+            "{name}: one label's inline descendants"
+        );
+        assert!(
+            visible.contains("AUDIT SPACE EXISTING SPACE AUDIT BUTTON"),
+            "{name}: existing whitespace"
+        );
+        assert!(
+            !raw.contains("<form") && !raw.contains("<button") && !raw.contains("<input"),
+            "{name}: form remains static"
+        );
+    }
+}
+
+#[test]
+fn alternate_xhtml_content_preserves_real_fallback_image_in_both_kf8_outputs() {
+    // REQ: UFH-002. Each mechanism has its own synthetic EPUB and independent
+    // PalmDB/KF8 image-record assertion, separate from OPF fallback tests.
+    for kind in ["picture", "srcset", "object"] {
+        let input = epub::alternate_xhtml_image(kind);
+        for (format_name, format) in [
+            ("AZW3", OutputFormat::Azw3),
+            ("Dual MOBI", OutputFormat::Mobi),
+        ] {
+            let tmp = TempDir::new("alternate-xhtml-warning");
+            let src = tmp.write("input.epub", &input);
+            let extension = if format == OutputFormat::Azw3 {
+                "azw3"
+            } else {
+                "mobi"
+            };
+            let dst = tmp.path().join(format!("output.{extension}"));
+            let cli = std::process::Command::new(env!("CARGO_BIN_EXE_epub3-kindle"))
+                .arg(&src)
+                .arg("-o")
+                .arg(&dst)
+                .output()
+                .expect("run alternate-content CLI conversion");
+            assert_eq!(
+                cli.status.code(),
+                Some(1),
+                "{kind}/{format_name}: warning-bearing success"
+            );
+            assert!(dst.is_file(), "{kind}/{format_name}: output exists");
+            assert!(
+                String::from_utf8_lossy(&cli.stderr).contains("warning[W002]:"),
+                "{kind}/{format_name}: CLI W002"
+            );
+
+            let outcome = memory::convert_with_warnings(
+                &input,
+                &ConvertOptions {
+                    format,
+                    compression: Compression::None,
+                },
+            )
+            .expect("alternate content must convert");
+            assert!(
+                outcome
+                    .warnings()
+                    .iter()
+                    .any(|warning| warning.code == WarningCode::W002),
+                "{kind}/{format_name}: API W002"
+            );
+            let db = PalmDb::parse(outcome.value()).expect("independent PalmDB parse");
+            let kf8_index = if format == OutputFormat::Mobi {
+                db.mobi_header(0)
+                    .unwrap()
+                    .exth_u32(121)
+                    .expect("Dual KF8 boundary") as usize
+            } else {
+                0
+            };
+            let target = TargetProjection::parse_at(outcome.value(), kf8_index)
+                .expect("independent KF8 projection");
+            assert!(
+                target.header.version >= 8,
+                "{kind}/{format_name}: KF8 section"
+            );
+            let raw = &target.rawml;
+            let before = format!("AUDIT_BEFORE_{kind}");
+            let after = format!("AUDIT_AFTER_{kind}");
+            assert!(
+                raw.find(&before).unwrap() < raw.find("AUDIT_FALLBACK_IMAGE").unwrap(),
+                "{kind}/{format_name}: before/image order"
+            );
+            assert!(
+                raw.find("AUDIT_FALLBACK_IMAGE").unwrap() < raw.find(&after).unwrap(),
+                "{kind}/{format_name}: image/after order"
+            );
+            if kind == "object" {
+                assert!(
+                    raw.contains("AUDIT_OBJECT_TEXT"),
+                    "{format_name}: object fallback text"
+                );
+            }
+            assert!(
+                !raw.contains("<picture")
+                    && !raw.contains("<source")
+                    && !raw.contains("<object")
+                    && !raw.contains("srcset="),
+                "{kind}/{format_name}: unsupported mechanism removed"
+            );
+            let image_tag = raw
+                .split("<img")
+                .nth(1)
+                .expect("fallback img retained")
+                .split('>')
+                .next()
+                .unwrap();
+            let embed = image_tag
+                .split("kindle:embed:")
+                .nth(1)
+                .expect("fallback img has Kindle reference");
+            let number = decode_embed_number(embed.split(['?', '"', '\'']).next().unwrap())
+                .expect("decode independent base32 embed number");
+            let record = target
+                .embedded_bytes(number)
+                .expect("image reference resolves to actual record");
+            let pixel = image::load_from_memory(record)
+                .expect("referenced image record decodes")
+                .to_rgb8();
+            assert_eq!(
+                pixel.get_pixel(0, 0).0,
+                [230, 20, 40],
+                "{kind}/{format_name}: referenced record must be fallback image, not candidate"
+            );
+        }
+    }
+}
+
+fn assert_fixed_page_flow(
+    source: &SourceModel,
+    target: &TargetProjection<'_>,
+    section_index: usize,
+    fdst_ranges: &[(u32, u32)],
+    raw: &[u8],
+) {
+    let source_page = &source.sections[section_index];
+    let target_page = &target.sections[section_index];
+    assert!(
+        source_page.fixed && target_page.fixed,
+        "page {section_index} is fixed"
+    );
+    assert_eq!(
+        target_page.visible_text, source_page.visible_text,
+        "page {section_index} reading text and order"
+    );
+    assert_eq!(
+        target_page.images.len(),
+        1,
+        "page {section_index} image count"
+    );
+    let flow = target_page.images[0]
+        .strip_prefix("kindle:flow:")
+        .expect("fixed page references a presentation flow");
+    let flow_number = flow
+        .split('?')
+        .next()
+        .unwrap()
+        .parse::<usize>()
+        .expect("decimal page-flow number");
+    let (start, end) = fdst_ranges[flow_number];
+    let svg = std::str::from_utf8(&raw[start as usize..end as usize]).expect("UTF-8 page SVG");
+    let viewport = source_page
+        .viewport
+        .as_deref()
+        .expect("source page viewport");
+    let section_raw = target
+        .rawml
+        .split("<html")
+        .nth(section_index + 1)
+        .expect("target page section")
+        .split("</html>")
+        .next()
+        .unwrap();
+    assert!(
+        section_raw.contains(&format!("content=\"{viewport}\"")),
+        "page {section_index} retains its source viewport: {section_raw}"
+    );
+    assert!(
+        svg.contains("width=\"100%\" height=\"100%\""),
+        "page {section_index} image fills its declared viewport"
+    );
+    let embed = svg
+        .split("kindle:embed:")
+        .nth(1)
+        .expect("page SVG references an image record");
+    let embed_number = decode_embed_number(embed.split(['?', '"', '\'']).next().unwrap())
+        .expect("decode page image reference");
+    let record = target
+        .embedded_bytes(embed_number)
+        .expect("page image record exists");
+    let source_href = &source_page.images[0].0;
+    let expected = &source
+        .resources
+        .get(source_href)
+        .expect("source page image resource")
+        .1;
+    let actual_pixel = image::load_from_memory(record)
+        .expect("target page image decodes")
+        .to_rgba8();
+    let expected_pixel = image::load_from_memory(expected)
+        .expect("source page image decodes")
+        .to_rgba8();
+    assert_eq!(
+        actual_pixel.dimensions(),
+        expected_pixel.dimensions(),
+        "page {section_index} image dimensions"
+    );
+    assert_eq!(
+        actual_pixel.get_pixel(0, 0),
+        expected_pixel.get_pixel(0, 0),
+        "page {section_index} image must resolve to its own source image"
+    );
+}
+
+#[test]
+fn distinct_fixed_pages_preserve_source_flows_in_azw3_and_dual_kf8() {
+    // REQ: LAYOUT-005, SEM-011. The two fixed source pages contain different
+    // images so a count-only check cannot pass if both link to one record.
+    let input = epub::fixed_layout_distinct_pages();
+    let source = SourceModel::parse(&input).expect("independent fixed source model");
+    assert_eq!(source.sections.len(), 2);
+    assert_eq!(
+        source
+            .sections
+            .iter()
+            .map(|s| s.images[0].0.as_str())
+            .collect::<Vec<_>>(),
+        ["EPUB/images/page.png", "EPUB/images/page2.png"]
+    );
+    for (name, format) in [
+        ("AZW3", OutputFormat::Azw3),
+        ("Dual MOBI", OutputFormat::Mobi),
+    ] {
+        let output = memory::convert(
+            &input,
+            &ConvertOptions {
+                format,
+                compression: Compression::None,
+            },
+        )
+        .expect("fixed layout converts");
+        let db = PalmDb::parse(&output).expect("independent PalmDB");
+        let kf8_index = if format == OutputFormat::Mobi {
+            db.mobi_header(0)
+                .unwrap()
+                .exth_u32(121)
+                .expect("Dual KF8 boundary") as usize
+        } else {
+            0
+        };
+        let target =
+            TargetProjection::parse_at(&output, kf8_index).expect("independent KF8 projection");
+        assert!(target.header.version >= 8, "{name}: KF8 section");
+        assert_eq!(
+            target.sections.len(),
+            source.sections.len(),
+            "{name}: spine page count"
+        );
+        assert_eq!(
+            target.exth_text(122).as_deref(),
+            Some("true"),
+            "{name}: fixed signal"
+        );
+        let resc = target.resc_metadata().expect("independent RESC metadata");
+        for (key, expected) in [
+            ("rendition:orientation", source.orientation.as_deref()),
+            ("rendition:spread", source.spread.as_deref()),
+            ("rendition:viewport", source.viewport.as_deref()),
+        ] {
+            assert_eq!(
+                resc.get(key).map(String::as_str),
+                expected,
+                "{name}: RESC {key}"
+            );
+        }
+        let spine = target
+            .resc_spine_properties()
+            .expect("independent RESC spine");
+        assert_eq!(spine.len(), 2, "{name}: RESC page count");
+        for (index, ((_, properties, linear), page)) in
+            spine.iter().zip(&source.sections).enumerate()
+        {
+            assert_eq!(
+                properties, &page.source_properties,
+                "{name}: page {index} spread side"
+            );
+            assert!(*linear, "{name}: page {index} remains linear");
+        }
+        let fdst_index = target
+            .header
+            .global_record_index(
+                target.header.fdst_record.expect("KF8 FDST"),
+                if kf8_index == 0 {
+                    "global"
+                } else {
+                    "section-relative"
+                },
+            )
+            .unwrap();
+        let fdst = parse_fdst(target.db.record(fdst_index).unwrap()).expect("independent FDST");
+        let raw = reconstruct_text_raw(&target.db, &target.header)
+            .expect("independent KF8 text and flows");
+        let svg_flows = fdst
+            .ranges
+            .iter()
+            .filter(|(start, end)| {
+                std::str::from_utf8(&raw[*start as usize..*end as usize])
+                    .is_ok_and(|flow| flow.contains("<svg"))
+            })
+            .count();
+        assert_eq!(svg_flows, 2, "{name}: exactly two fixed page SVG flows");
+        let first = target.rawml.find(&source.sections[0].visible_text).unwrap();
+        let second = target.rawml.find(&source.sections[1].visible_text).unwrap();
+        assert!(first < second, "{name}: source spine order");
+        for index in 0..2 {
+            assert_fixed_page_flow(&source, &target, index, &fdst.ranges, &raw);
+        }
+        assert_ne!(
+            target.sections[0].images[0], target.sections[1].images[0],
+            "{name}: pages must use distinct flows"
+        );
+    }
+}
+
+#[test]
+fn mixed_reflow_and_fixed_page_remain_distinct_in_azw3_and_dual_kf8() {
+    // REQ: LAYOUT-008, SEM-012. This is separate from the two-page fixed
+    // fixture: a reflow section must not acquire a fixed page presentation.
+    let input = epub::mixed_layout();
+    let source = SourceModel::parse(&input).expect("independent mixed source model");
+    assert_eq!(
+        source
+            .sections
+            .iter()
+            .map(|section| section.fixed)
+            .collect::<Vec<_>>(),
+        [false, true]
+    );
+    for (name, format) in [
+        ("AZW3", OutputFormat::Azw3),
+        ("Dual MOBI", OutputFormat::Mobi),
+    ] {
+        let output = memory::convert(
+            &input,
+            &ConvertOptions {
+                format,
+                compression: Compression::None,
+            },
+        )
+        .expect("mixed layout converts");
+        let db = PalmDb::parse(&output).expect("independent PalmDB");
+        let kf8_index = if format == OutputFormat::Mobi {
+            db.mobi_header(0)
+                .unwrap()
+                .exth_u32(121)
+                .expect("Dual KF8 boundary") as usize
+        } else {
+            0
+        };
+        let target =
+            TargetProjection::parse_at(&output, kf8_index).expect("independent KF8 projection");
+        assert_eq!(target.sections.len(), 2, "{name}: mixed spine order");
+        assert_eq!(
+            target
+                .sections
+                .iter()
+                .map(|section| section.fixed)
+                .collect::<Vec<_>>(),
+            [false, true],
+            "{name}: separate layout classification"
+        );
+        assert_eq!(
+            target.sections[0].visible_text, source.sections[0].visible_text,
+            "{name}: reflow text"
+        );
+        assert!(
+            target.sections[0].images.is_empty(),
+            "{name}: reflow section has no page flow"
+        );
+        let spine = target
+            .resc_spine_properties()
+            .expect("independent mixed RESC spine");
+        assert_eq!(spine.len(), 2, "{name}: mixed RESC section count");
+        for (index, ((_, properties, _), section)) in spine.iter().zip(&source.sections).enumerate()
+        {
+            assert_eq!(
+                properties, &section.source_properties,
+                "{name}: source layout override {index}"
+            );
+        }
+        let fdst_index = target
+            .header
+            .global_record_index(
+                target.header.fdst_record.expect("KF8 FDST"),
+                if kf8_index == 0 {
+                    "global"
+                } else {
+                    "section-relative"
+                },
+            )
+            .unwrap();
+        let fdst =
+            parse_fdst(target.db.record(fdst_index).unwrap()).expect("independent mixed FDST");
+        let raw = reconstruct_text_raw(&target.db, &target.header)
+            .expect("independent mixed KF8 text and flows");
+        let svg_flows = fdst
+            .ranges
+            .iter()
+            .filter(|(start, end)| {
+                std::str::from_utf8(&raw[*start as usize..*end as usize])
+                    .is_ok_and(|flow| flow.contains("<svg"))
+            })
+            .count();
+        assert_eq!(svg_flows, 1, "{name}: only fixed section has page SVG flow");
+        assert_fixed_page_flow(&source, &target, 1, &fdst.ranges, &raw);
+    }
 }
 
 #[test]

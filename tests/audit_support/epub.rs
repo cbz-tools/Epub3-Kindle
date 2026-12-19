@@ -150,6 +150,65 @@ pub fn minimal_reflowable() -> Vec<u8> {
     ])
 }
 
+pub fn static_form_boundaries() -> Vec<u8> {
+    let opf = package(
+        "",
+        r#"<item id="nav" href="nav.xhtml" media-type="application/xhtml+xml" properties="nav"/>
+<item id="c1" href="text/ch1.xhtml" media-type="application/xhtml+xml"/>"#,
+        r#"<itemref idref="c1"/>"#,
+        "",
+    );
+    let body = "<p>AUDIT_BEFORE<form method=\"get\" action=\"page.xhtml\"><label for=\"field\">AUDIT_FORM_LABEL</label><input id=\"field\" type=\"text\" name=\"field\"/><button type=\"submit\">AUDIT_FORM_BUTTON</button></form>AUDIT_AFTER</p><p>AUDIT_INLINE_PRE<em>AUDIT_INLINE_MID</em>AUDIT_INLINE_POST</p><p><label>AUDIT_SINGLE_<em>LABEL</em>_END</label></p><p><label>AUDIT SPACE</label> EXISTING SPACE <button>AUDIT BUTTON</button></p>";
+    write_epub(vec![
+        Entry::text("EPUB/package.opf", opf),
+        Entry::text("EPUB/nav.xhtml", nav(&[("text/ch1.xhtml", "Chapter One")])),
+        Entry::text("EPUB/text/ch1.xhtml", xhtml("Form", "en", "", body, "")),
+    ])
+}
+
+pub fn alternate_xhtml_image(kind: &str) -> Vec<u8> {
+    let opf = package(
+        "",
+        r#"<item id="nav" href="nav.xhtml" media-type="application/xhtml+xml" properties="nav"/>
+<item id="c1" href="text/ch1.xhtml" media-type="application/xhtml+xml"/>
+<item id="fallback" href="images/fallback.png" media-type="image/png"/>
+<item id="candidate" href="images/candidate.png" media-type="image/png"/>"#,
+        r#"<itemref idref="c1"/>"#,
+        "",
+    );
+    let construct = match kind {
+        "picture" => {
+            r#"<picture><source srcset="../images/candidate.png" type="image/png"/><img src="../images/fallback.png" alt="AUDIT_FALLBACK_IMAGE"/></picture>"#
+        }
+        "srcset" => {
+            r#"<img src="../images/fallback.png" srcset="../images/candidate.png 2x" alt="AUDIT_FALLBACK_IMAGE"/>"#
+        }
+        "object" => {
+            r#"<object data="../images/candidate.png" type="image/png"><span>AUDIT_OBJECT_TEXT</span><img src="../images/fallback.png" alt="AUDIT_FALLBACK_IMAGE"/></object>"#
+        }
+        _ => panic!("unknown alternate-content fixture"),
+    };
+    let body = format!("<p>AUDIT_BEFORE_{kind}</p>{construct}<p>AUDIT_AFTER_{kind}</p>");
+    write_epub(vec![
+        Entry::text("EPUB/package.opf", opf),
+        Entry::text("EPUB/nav.xhtml", nav(&[("text/ch1.xhtml", "Chapter One")])),
+        Entry::text(
+            "EPUB/text/ch1.xhtml",
+            xhtml("Alternate", "en", "", &body, ""),
+        ),
+        Entry::binary("EPUB/images/fallback.png", solid_png([230, 20, 40])),
+        Entry::binary("EPUB/images/candidate.png", solid_png([20, 40, 230])),
+    ])
+}
+
+fn solid_png(color: [u8; 3]) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    PngEncoder::new(&mut bytes)
+        .write_image(&color, 1, 1, ColorType::Rgb8.into())
+        .unwrap();
+    bytes
+}
+
 pub fn epc001_canonical_document_targets() -> Vec<u8> {
     let opf = package(
         "",
@@ -915,7 +974,11 @@ pub fn fixed_layout() -> Vec<u8> {
 }
 
 pub fn fixed_layout_primary_horizontal_rl() -> Vec<u8> {
-    fixed_layout_with_primary_writing_mode(true, Some("horizontal-rl"))
+    fixed_layout_with_primary_writing_mode(true, Some("horizontal-rl"), false)
+}
+
+pub fn fixed_layout_distinct_pages() -> Vec<u8> {
+    fixed_layout_with_primary_writing_mode(true, None, true)
 }
 
 /// The fixed-layout authority input deliberately omits Amazon's legacy
@@ -1085,12 +1148,13 @@ pub fn epc008_fixed_layout_xhtml_with_inline_svg() -> Vec<u8> {
 }
 
 fn fixed_layout_with_original_resolution(explicit_original_resolution: bool) -> Vec<u8> {
-    fixed_layout_with_primary_writing_mode(explicit_original_resolution, None)
+    fixed_layout_with_primary_writing_mode(explicit_original_resolution, None, false)
 }
 
 fn fixed_layout_with_primary_writing_mode(
     explicit_original_resolution: bool,
     primary_writing_mode: Option<&str>,
+    distinct_pages: bool,
 ) -> Vec<u8> {
     let original_resolution = if explicit_original_resolution {
         r#"<meta name="original-resolution" content="1200x800"/>"#
@@ -1100,19 +1164,26 @@ fn fixed_layout_with_primary_writing_mode(
     let primary_writing_mode = primary_writing_mode
         .map(|mode| format!(r#"<meta name="primary-writing-mode" content="{mode}"/>"#))
         .unwrap_or_default();
+    let second_image_item = if distinct_pages {
+        r#"<item id="page2" href="images/page2.png" media-type="image/png"/>"#
+    } else {
+        ""
+    };
     let opf = package(
         "",
-        r#"<item id="nav" href="nav.xhtml" media-type="application/xhtml+xml" properties="nav"/>
+        &format!(
+            r#"<item id="nav" href="nav.xhtml" media-type="application/xhtml+xml" properties="nav"/>
 <item id="p1" href="text/p1.xhtml" media-type="application/xhtml+xml"/>
 <item id="p2" href="text/p2.xhtml" media-type="application/xhtml+xml"/>
-<item id="page" href="images/page.png" media-type="image/png"/>"#,
+<item id="page" href="images/page.png" media-type="image/png"/>{second_image_item}"#
+        ),
         r#"<itemref idref="p1" properties="page-spread-left"/><itemref idref="p2" properties="page-spread-right"/>"#,
         &format!(
             r#"<meta property="rendition:layout">pre-paginated</meta><meta property="rendition:orientation">landscape</meta><meta property="rendition:spread">both</meta><meta property="rendition:viewport">width=1200,height=800</meta>{original_resolution}{primary_writing_mode}"#
         ),
     );
     let head = "<meta name=\"viewport\" content=\"width=1200,height=800\"/><style>html,body{margin:0;width:1200px;height:800px}</style>";
-    write_epub(vec![
+    let mut entries = vec![
         Entry::text("EPUB/package.opf", opf),
         Entry::text(
             "EPUB/nav.xhtml",
@@ -1134,12 +1205,23 @@ fn fixed_layout_with_primary_writing_mode(
                 "P2",
                 "en",
                 "",
-                "<img src=\"../images/page.png\"/><p>AUTH_FIXED_PAGE_2</p>",
+                if distinct_pages {
+                    "<img src=\"../images/page2.png\"/><p>AUTH_FIXED_PAGE_2</p>"
+                } else {
+                    "<img src=\"../images/page.png\"/><p>AUTH_FIXED_PAGE_2</p>"
+                },
                 head,
             ),
         ),
         Entry::binary("EPUB/images/page.png", tiny_png()),
-    ])
+    ];
+    if distinct_pages {
+        entries.push(Entry::binary(
+            "EPUB/images/page2.png",
+            solid_png([20, 40, 230]),
+        ));
+    }
+    write_epub(entries)
 }
 
 pub fn fixed_layout_with_degraded_viewport() -> Vec<u8> {

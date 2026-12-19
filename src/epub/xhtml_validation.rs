@@ -150,6 +150,18 @@ pub(super) fn sanitize_unsupported_xhtml(
                 }
             };
             warnings.add_category_once(code, message);
+            // A label or button is a distinct readable control after its
+            // interactive wrapper is removed. Keep its descendants intact,
+            // but do not fuse its text with adjacent content or controls.
+            if matches!(local_name.to_ascii_lowercase().as_str(), "label" | "button") {
+                if closing {
+                    if !source[tag_end + 1..].starts_with(char::is_whitespace) {
+                        result.push(' ');
+                    }
+                } else if !result.ends_with(char::is_whitespace) && !result.is_empty() {
+                    result.push(' ');
+                }
+            }
             cursor = tag_end + 1;
             continue;
         }
